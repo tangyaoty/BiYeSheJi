@@ -4,6 +4,7 @@ from typing import List, Set,Dict, Tuple, Optional
 from Model import Satellite,Solution,ScheduledTask,Task,ConstraintChecker
 
 #--------------------------破坏算子--------------------
+#dd
 class DestroyHeu(ABC):
     def __init__(self, heur_id: int):
         self.Heur_Id = heur_id
