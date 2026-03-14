@@ -27,7 +27,7 @@ def plot_satellite_schedules(solution: Solution, satellites: List[Satellite],
     colors = {
         TaskType.SEEK: '#FF6B6B',      # 红色 - 搜索
         TaskType.IDENTIFY: '#4ECDC4',  # 青色 - 识别
-        TaskType.TRACK: '#95E1D3'      # 浅绿 - 跟踪
+        TaskType.TRACK: "#55CB92"      # 浅绿 - 跟踪
     }
     
     # 创建图形，每个卫星一个子图
@@ -225,3 +225,273 @@ def visualize_solution(solution: Solution, satellites: List[Satellite],
     plot_satellite_utilization(solution, satellites, plan_duration, util_path)
     
     print("\n可视化完成！")
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  以下四个函数由 output_stats.py 调用，用于统计报告图表
+# ══════════════════════════════════════════════════════════════════════
+
+import math as _math
+
+
+def _get_sat_time_energy(solution: Solution, satellites: List[Satellite],
+                         plan_duration: float):
+    """内部辅助：计算每颗卫星的时间占比与能量占比列表"""
+    labels, time_ratios, energy_ratios = [], [], []
+    for sat in satellites:
+        tasks = solution.satellite_schedules.get(sat.sat_id, [])
+        busy = sum(st.end_time - st.start_time for st in tasks)
+        time_r = busy / plan_duration if plan_duration > 0 else 0.0
+
+        power = sat.sar_power_watts
+        num_orbits = _math.ceil(plan_duration / sat.orbit_period_minutes)
+        cap = power * sat.max_imaging_time_per_orbit * num_orbits
+        energy_r = (power * busy) / cap if cap > 0 else 0.0
+
+        labels.append(f"卫星{sat.sat_id}")
+        time_ratios.append(time_r * 100)
+        energy_ratios.append(energy_r * 100)
+    return labels, time_ratios, energy_ratios
+
+
+def plot_time_ratio_bar(solution: Solution, satellites: List[Satellite],
+                        plan_duration: float = 86400,
+                        save_path: str = None):
+    """
+    柱状图：各卫星执行任务时间占比（执行时间 / 规划周期 × 100%）
+    """
+    labels, time_ratios, _ = _get_sat_time_energy(solution, satellites, plan_duration)
+
+    fig, ax = plt.subplots(figsize=(14, 5))
+    x = np.arange(len(labels))
+    bars = ax.bar(x, time_ratios, color='steelblue', alpha=0.82, width=0.55,
+                  edgecolor='white', linewidth=0.8)
+
+    # 在柱顶标注数值
+    for bar, val in zip(bars, time_ratios):
+        ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + 0.3,
+                f"{val:.1f}%", ha='center', va='bottom', fontsize=9)
+
+    ax.axhline(y=100, color='red', linestyle='--', linewidth=1, alpha=0.6, label='100% 上限')
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, rotation=45, ha='right', fontsize=10)
+    ax.set_ylabel("执行时间占规划周期比例 (%)", fontsize=11, fontweight='bold')
+    ax.set_title("各卫星执行任务时间占比", fontsize=13, fontweight='bold')
+    ax.set_ylim(0, max(max(time_ratios, default=0) * 1.25, 5))
+    ax.legend(fontsize=9)
+    ax.grid(axis='y', alpha=0.3, linestyle='--')
+    plt.tight_layout()
+
+    if save_path:
+        plt.savefig(save_path, dpi=300, bbox_inches='tight')
+        print(f"  → 已保存: {save_path}")
+    else:
+        plt.show()
+    plt.close()
+
+
+def plot_energy_ratio_bar(solution: Solution, satellites: List[Satellite],
+                          plan_duration: float = 86400,
+                          save_path: str = None):
+    """
+    柱状图：各卫星能量使用占比（实际耗能 / 最大可用能量 × 100%）
+    """
+    labels, _, energy_ratios = _get_sat_time_energy(solution, satellites, plan_duration)
+
+    fig, ax = plt.subplots(figsize=(14, 5))
+    x = np.arange(len(labels))
+
+    # 用渐变色区分高低能耗
+    cmap = plt.cm.RdYlGn_r
+    colors = [cmap(v / 100) for v in energy_ratios]
+    bars = ax.bar(x, energy_ratios, color=colors, alpha=0.85, width=0.55,
+                  edgecolor='white', linewidth=0.8)
+
+    for bar, val in zip(bars, energy_ratios):
+        ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + 0.3,
+                f"{val:.1f}%", ha='center', va='bottom', fontsize=9)
+
+    ax.axhline(y=100, color='red', linestyle='--', linewidth=1, alpha=0.6, label='100% 上限')
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, rotation=45, ha='right', fontsize=10)
+    ax.set_ylabel("能量使用占可用能量比例 (%)", fontsize=11, fontweight='bold')
+    ax.set_title("各卫星能量使用占比", fontsize=13, fontweight='bold')
+    ax.set_ylim(0, max(max(energy_ratios, default=0) * 1.25, 5))
+    ax.legend(fontsize=9)
+    ax.grid(axis='y', alpha=0.3, linestyle='--')
+
+    # 添加 colorbar 作为图例
+    sm = plt.cm.ScalarMappable(cmap=cmap, norm=plt.Normalize(vmin=0, vmax=100))
+    sm.set_array([])
+    cbar = plt.colorbar(sm, ax=ax, pad=0.01)
+    cbar.set_label("能量使用率 (%)", fontsize=9)
+
+    plt.tight_layout()
+    if save_path:
+        plt.savefig(save_path, dpi=300, bbox_inches='tight')
+        print(f"  → 已保存: {save_path}")
+    else:
+        plt.show()
+    plt.close()
+
+
+def plot_task_type_stacked_bar(solution: Solution, satellites: List[Satellite],
+                               save_path: str = None):
+    """
+    堆叠柱状图：各卫星各类任务（SEEK / IDENTIFY / TRACK）完成数量及占比
+    """
+    task_types = list(TaskType)
+    type_colors = {
+        TaskType.SEEK:     '#FF6B6B',
+        TaskType.IDENTIFY: '#4ECDC4',
+        TaskType.TRACK:    '#55CB92',
+    }
+    type_labels = {
+        TaskType.SEEK:     'SEEK 搜索',
+        TaskType.IDENTIFY: 'IDENTIFY 识别',
+        TaskType.TRACK:    'TRACK 跟踪',
+    }
+
+    labels = []
+    counts: Dict[TaskType, List[int]] = {t: [] for t in task_types}
+
+    for sat in satellites:
+        tasks = solution.satellite_schedules.get(sat.sat_id, [])
+        labels.append(f"卫星{sat.sat_id}")
+        tcount = {t: 0 for t in task_types}
+        for st in tasks:
+            tcount[st.demand_task.task_type] += 1
+        for t in task_types:
+            counts[t].append(tcount[t])
+
+    x = np.arange(len(labels))
+    fig, ax = plt.subplots(figsize=(14, 6))
+
+    bottoms = np.zeros(len(labels))
+    bars_list = []
+    for t in task_types:
+        vals = np.array(counts[t], dtype=float)
+        b = ax.bar(x, vals, bottom=bottoms, label=type_labels[t],
+                   color=type_colors[t], alpha=0.85, width=0.55,
+                   edgecolor='white', linewidth=0.8)
+        bars_list.append((b, vals))
+        # 在每段中间标注数量（值>0时才显示）
+        for i, (bar, v) in enumerate(zip(b, vals)):
+            if v > 0:
+                mid = bottoms[i] + v / 2
+                ax.text(bar.get_x() + bar.get_width() / 2, mid,
+                        str(int(v)), ha='center', va='center',
+                        fontsize=8, color='white', fontweight='bold')
+        bottoms += vals
+
+    # 柱顶标注总数
+    for i, total in enumerate(bottoms):
+        ax.text(x[i], total + 0.3, str(int(total)),
+                ha='center', va='bottom', fontsize=9, fontweight='bold')
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, rotation=45, ha='right', fontsize=10)
+    ax.set_ylabel("任务数量", fontsize=11, fontweight='bold')
+    ax.set_title("各卫星各类任务完成数量（堆叠柱状图）", fontsize=13, fontweight='bold')
+    ax.legend(loc='upper right', fontsize=10)
+    ax.grid(axis='y', alpha=0.3, linestyle='--')
+    plt.tight_layout()
+
+    if save_path:
+        plt.savefig(save_path, dpi=300, bbox_inches='tight')
+        print(f"  → 已保存: {save_path}")
+    else:
+        plt.show()
+    plt.close()
+
+
+def plot_task_type_pie(solution: Solution, satellites: List[Satellite],
+                       save_path: str = None):
+    """
+    饼图：全局各类任务完成占比 + 每颗卫星各类任务占比子图
+    布局：左侧大饼图为全局，右侧若干小饼图为各卫星
+    """
+    task_types = list(TaskType)
+    type_colors = ['#FF6B6B', '#4ECDC4', '#55CB92']
+    type_labels_short = [t.value for t in task_types]
+
+    # ── 汇总全局数据 ──
+    global_counts = {t: 0 for t in task_types}
+    sat_data = []  # list of (sat_id, {TaskType: count})
+    for sat in satellites:
+        tasks = solution.satellite_schedules.get(sat.sat_id, [])
+        tcount = {t: 0 for t in task_types}
+        for st in tasks:
+            tcount[st.demand_task.task_type] += 1
+            global_counts[st.demand_task.task_type] += 1
+        sat_data.append((sat.sat_id, tcount))
+
+    n_sats = len(satellites)
+    # 布局：1 列大饼 + ceil(n_sats/2) 行 × 2 列小饼
+    cols = 3
+    rows = max(1, _math.ceil(n_sats / cols))
+    fig = plt.figure(figsize=(6 + cols * 3.5, max(4, rows * 3)))
+    # 左半：全局大饼
+    ax_global = fig.add_subplot(rows, cols + 1, (1, rows * (cols + 1) - cols))
+
+    g_vals = [global_counts[t] for t in task_types]
+    g_total = sum(g_vals)
+    if g_total > 0:
+        wedges, texts, autotexts = ax_global.pie(
+            g_vals,
+            labels=type_labels_short,
+            colors=type_colors,
+            autopct=lambda p: f"{p:.1f}%\n({int(round(p * g_total / 100))}个)",
+            startangle=90,
+            pctdistance=0.72,
+            wedgeprops=dict(edgecolor='white', linewidth=1.5)
+        )
+        for at in autotexts:
+            at.set_fontsize(9)
+    else:
+        ax_global.text(0, 0, "无数据", ha='center', va='center', fontsize=12, color='gray')
+    ax_global.set_title(f"全局任务类型占比\n（总计 {g_total} 个）",
+                        fontsize=12, fontweight='bold')
+
+    # 右侧：各卫星小饼
+    for idx, (sat_id, tcount) in enumerate(sat_data):
+        row_i = idx // cols
+        col_i = idx % cols
+        subplot_idx = row_i * (cols + 1) + col_i + 2   # 偏移 1 列留给大饼
+        ax_s = fig.add_subplot(rows, cols + 1, subplot_idx)
+
+        vals = [tcount[t] for t in task_types]
+        total = sum(vals)
+        if total > 0:
+            ax_s.pie(
+                vals,
+                colors=type_colors,
+                autopct=lambda p: f"{p:.0f}%" if p > 5 else "",
+                startangle=90,
+                pctdistance=0.75,
+                wedgeprops=dict(edgecolor='white', linewidth=1)
+            )
+        else:
+            ax_s.text(0, 0, "无任务", ha='center', va='center', fontsize=8, color='gray')
+        ax_s.set_title(f"卫星{sat_id}\n({total}个)", fontsize=9)
+
+    # 图例放底部
+    legend_handles = [
+        mpatches.Patch(facecolor=type_colors[i], edgecolor='white',
+                       label=type_labels_short[i])
+        for i in range(len(task_types))
+    ]
+    fig.legend(handles=legend_handles,
+               loc='lower center', ncol=len(task_types),
+               fontsize=10, frameon=True,
+               bbox_to_anchor=(0.5, 0.01))
+
+    fig.suptitle("各类任务完成占比（饼图）", fontsize=14, fontweight='bold', y=1.01)
+    plt.tight_layout()
+
+    if save_path:
+        plt.savefig(save_path, dpi=300, bbox_inches='tight')
+        print(f"  → 已保存: {save_path}")
+    else:
+        plt.show()
+    plt.close()

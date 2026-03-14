@@ -522,6 +522,27 @@ def run_alns_example():
         inner_iterations=100
     )
     print(f"优化完成，最优收益: {best_solution.total_profit:.2f}")
+    
+    # ========== 可视化结果 ==========
+    from visualization import visualize_solution
+    print("\n开始生成可视化图表...")
+    visualize_solution(
+        solution=best_solution,
+        satellites=satellites,
+        plan_duration=plan_duration,
+        output_dir=r"D:\desktop\毕设\pythonProject\Sea\results"
+    )
+
+    # ========== 统计报告（文字输出 + 统计图表）==========
+    from output_stats import report_all
+    print("\n开始生成统计报告...")
+    report_all(
+        solution=best_solution,
+        satellites=satellites,
+        plan_duration=plan_duration,
+        output_dir=r"D:\desktop\毕设\pythonProject\Sea\results"
+    )
+
     return best_solution
 
 if __name__ == "__main__":
