@@ -144,7 +144,8 @@ class GreedyProfitRepair(RepairHeu):
 
             # 计算任务的最早和最晚开始时间（基于依赖和跟踪约束）
             earliest, latest = self._compute_time_window(task, solution)
-
+            task.earliest_start = earliest
+            task.latest_start = latest
             # 尝试所有卫星的对应窗口
             best_sat = None
             best_window = None
@@ -159,39 +160,48 @@ class GreedyProfitRepair(RepairHeu):
                 else:
                     windows = sat.windows_track
 
-                # 初步过滤（类型、船舶、窗口空闲性、时间区间）
-                valid_windows = ConstraintChecker.filter_by_window_type(task, windows)
-                for window in valid_windows:
-                    # 靠边策略确定候选开始时间
-                    if earliest <= window.start_time:
-                        cand_start = window.start_time
-                    elif latest >= window.end_time:
-                        cand_start = window.end_time - task.duration
-                    else:
-                        cand_start = earliest
+                # 按类型和船舶 ID 初步过滤（不做单点可行性检查）
+                candidate_windows = [
+                    w for w in windows
+                    if w.ship_id == task.ship_id
+                    and w.end_time > earliest
+                    and w.start_time < latest + task.duration
+                ]
 
-                    # 检查是否完全在窗口内
-                    if (cand_start < window.start_time or
-                        cand_start + task.duration > window.end_time):
-                        continue
+                for window in candidate_windows:
+                    # 枚举窗口内所有空闲区间（限制在任务时间约束范围内）
+                    free_intervals = window.get_free_intervals(
+                        query_start=earliest,
+                        query_end=min(window.end_time, latest + task.duration)
+                    )
+                    for free_s, free_e in free_intervals:
+                        # 空闲区间需能容纳完整任务
+                        if free_e - free_s < task.duration:
+                            continue
+                        # 在空闲区间内，取最早可行开始时间
+                        cand_start = max(free_s, earliest)
+                        if cand_start + task.duration > free_e:
+                            continue
+                        # latest 约束
+                        if cand_start > latest:
+                            continue
 
-                    # 检查窗口内该时段是否空闲（filter_by_window_type 可能只检查了最早点）
-                    if not window.is_available(cand_start, cand_start + task.duration):
-                        continue
+                        # 检查卫星任务冲突 (C5)
+                        if not ConstraintChecker.check_c5_no_overlap(
+                                sat, cand_start, cand_start + task.duration):
+                            continue
 
-                    # 检查卫星任务冲突 (C5)
-                    if not ConstraintChecker.check_c5_no_overlap(sat, cand_start, cand_start + task.duration):
-                        continue
+                        # 检查能源约束 (C2)
+                        if not ConstraintChecker.check_c2_orbit_energy(
+                                sat, task, cand_start):
+                            continue
 
-                    # 检查能源约束 (C2)
-                    if not ConstraintChecker.check_c2_orbit_energy(sat, task, cand_start):
-                        continue
-
-                    # 选择最早开始时间对应的窗口
-                    if best_start is None or cand_start < best_start:
-                        best_start = cand_start
-                        best_sat = sat
-                        best_window = window
+                        # 选择最早开始时间对应的窗口
+                        if best_start is None or cand_start < best_start:
+                            best_start = cand_start
+                            best_sat = sat
+                            best_window = window
+                        break  # 当前窗口已找到最早可行点，不再遍历后续空闲区间
 
             if best_sat is not None:
                 # 执行插入
@@ -414,28 +424,36 @@ class RegretRepair(RepairHeu):
                     else:
                         windows = sat.windows_track
 
-                    valid_windows = ConstraintChecker.filter_by_window_type(task, windows)
-                    for window in valid_windows:
-                        if earliest <= window.start_time:
-                            cand_start = window.start_time
-                        elif latest >= window.end_time:
-                            cand_start = window.end_time - task.duration
-                        else:
-                            cand_start = earliest
+                    # 按类型和船舶 ID 初步过滤
+                    candidate_windows = [
+                        w for w in windows
+                        if w.ship_id == task.ship_id
+                        and w.end_time > earliest
+                        and w.start_time < latest + task.duration
+                    ]
 
-                        if (cand_start < window.start_time or
-                                cand_start + task.duration > window.end_time):
-                            continue
-                        if not window.is_available(cand_start, cand_start + task.duration):
-                            continue
-                        if not ConstraintChecker.check_c5_no_overlap(
-                                sat, cand_start, cand_start + task.duration):
-                            continue
-                        if not ConstraintChecker.check_c2_orbit_energy(sat, task, cand_start):
-                            continue
-
-                        # 候选收益：任务本身profit（位置不影响profit，但可加位置权重）
-                        candidates.append((task.profit, sat, window, cand_start))
+                    for window in candidate_windows:
+                        # 枚举空闲区间，找所有可行开始时间
+                        free_intervals = window.get_free_intervals(
+                            query_start=earliest,
+                            query_end=min(window.end_time, latest + task.duration)
+                        )
+                        for free_s, free_e in free_intervals:
+                            if free_e - free_s < task.duration:
+                                continue
+                            cand_start = max(free_s, earliest)
+                            if cand_start + task.duration > free_e:
+                                continue
+                            if cand_start > latest:
+                                continue
+                            if not ConstraintChecker.check_c5_no_overlap(
+                                    sat, cand_start, cand_start + task.duration):
+                                continue
+                            if not ConstraintChecker.check_c2_orbit_energy(
+                                    sat, task, cand_start):
+                                continue
+                            candidates.append((task.profit, sat, window, cand_start))
+                            break  # 每个窗口取最早可行点即可
 
                 if not candidates:
                     continue

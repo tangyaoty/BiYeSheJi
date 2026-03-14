@@ -61,6 +61,41 @@ class TimeWindow:
         self.occupied_intervals.append((start, end))
         self.occupied_intervals.sort()  # 保持有序
 
+    def get_free_intervals(self, query_start: float = None, query_end: float = None
+                           ) -> List[Tuple[float, float]]:
+        """
+        返回窗口内所有空闲区间列表，每个元素为 (free_start, free_end)。
+        可选参数 query_start / query_end 将结果限制在
+        [max(window.start_time, query_start), min(window.end_time, query_end)] 范围内。
+        """
+        lo = self.start_time if query_start is None else max(self.start_time, query_start)
+        hi = self.end_time   if query_end   is None else min(self.end_time,   query_end)
+        if lo >= hi:
+            return []
+
+        # 将已占用区间合并（occupied_intervals 已按 start 升序排列）
+        merged: List[Tuple[float, float]] = []
+        for s, e in self.occupied_intervals:
+            # 只保留与 [lo, hi] 有交集的占用段
+            cs, ce = max(s, lo), min(e, hi)
+            if cs >= ce:
+                continue
+            if merged and cs <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], ce))
+            else:
+                merged.append((cs, ce))
+
+        # 用占用段"切割" [lo, hi]，剩余即空闲区间
+        free: List[Tuple[float, float]] = []
+        cursor = lo
+        for occ_s, occ_e in merged:
+            if cursor < occ_s:
+                free.append((cursor, occ_s))
+            cursor = max(cursor, occ_e)
+        if cursor < hi:
+            free.append((cursor, hi))
+        return free
+
 @dataclass
 
 class Satellite:
