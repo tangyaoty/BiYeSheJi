@@ -87,7 +87,7 @@ class Satellite:
 
         self.sar_power_watts = 300  # 瓦
         self.orbit_period_minutes = 43200  # 12小时
-        self.max_imaging_time_per_orbit = 10800  # 60分钟 一圈可以用3600s
+        self.max_imaging_time_per_orbit = 14400  # 4个小时 一圈可以用s
         self.used_power = 0.0 #一开始还没用
 
         # === 新增：调度状态 ===
@@ -489,4 +489,3 @@ class ConstraintChecker:
                         violations.append(f"Sat{sat_id} Task{task.task_id}: C5与Task{prev_st.task_id}重叠")
 
         return len(violations) == 0, violations
-

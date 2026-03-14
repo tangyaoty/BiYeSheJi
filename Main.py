@@ -32,12 +32,14 @@ def insert_task_to_window(task: Task, window: TimeWindow) -> ScheduledTask:
     task.real_end = real_end
     task.if_scheduled = True
 
-    return ScheduledTask(
+    st = ScheduledTask(
         demand_task=task,
         satellite_id=window.satellite_id,
         start_time=real_start,
         end_time=real_end
     )
+    st.window = window  # 记录窗口引用，供破坏阶段精确清理占用
+    return st
 
 from 船和任务 import generate_ships_and_tasks   # 假设修正后的生成函数
 from 卫星和窗口 import generate_satellites   # 假设卫星生成函数已定义
@@ -271,190 +273,326 @@ class ALNSOptimizer:
             counts[i] = 0
 
     def run(self,
-            initial_solution: Solution,
-            max_iterations: int = 10000,
-            inner_iterations: int = 100,
-            initial_temperature_factor: float = 0.05,   # 升高：扩大早期探索接受率
-            cooling_rate: float = 0.9998,               # 放缓：延长高温探索阶段
-            destroy_min_ratio: float = 0.05,
-            destroy_max_ratio: float = 0.4,
-            sigma_global: float = 30,
-            sigma_local: float = 20,
-            sigma_bad: float = 5,
-            no_improve_threshold: int = 150,            # 触发重启的阈值
-            weight_update_frequency: int = 100) -> Solution:  # 更频繁更新权重
+            initial_sol: Solution,
+            max_iterations: int = 3000,
+            segment_size: int = 100,
+            min_remove: int = 3,
+            max_remove: int = 15,
+            init_temperature: float = 50.0,
+            cooling_rate: float = 0.998,
+            weight_decay: float = 0.8,
+            score_s1: float = 10.0,   # 找到新全局最优
+            score_s2: float = 5.0,    # 接受改进解（未更新全局最优）
+            score_s3: float = 2.0,    # Metropolis准则接受劣解
+            no_improve_threshold: int = 500,
+            max_restarts: int = 3
+            ) -> Solution:
         """
-        执行 ALNS 优化
+        ALNS 主循环：
+          - 轮盘赌选算子
+          - Metropolis SA 接受准则
+          - 按段更新算子权重：w_i ← λ * w_i + (1-λ) * score_i/count_i
+          - 连续 no_improve_threshold 次无改进触发重启，重启达 max_restarts 次则终止
+          - 每次迭代前拍窗口快照，拒绝时精确回滚
         """
-        # 初始化
-        current_sol = initial_solution
-        best_sol = copy.deepcopy(current_sol)
+        # ── 初始化 ──────────────────────────────────────────────
+        current_sol    = copy.deepcopy(initial_sol)
+        best_sol       = copy.deepcopy(initial_sol)
         current_profit = current_sol.total_profit
-        best_profit = current_profit
-        initial_profit = current_profit  # 记录初始收益，用于重启时参考
+        best_profit    = current_profit
 
-        # 设置初始温度（改进：更高温度保证早期探索）
-        if current_profit > 0:
-            self.temperature = (initial_temperature_factor * current_profit)
-        else:
-            self.temperature = 1.0
-        initial_temperature = self.temperature
+        # 卫星状态同步到 current_sol
+        self._sync_satellites(current_sol)
+        self._restore_windows_from_sol(current_sol)
 
-        destroy_ratio = destroy_min_ratio
-        no_improve = 0
-        restart_count = 0
+        temperature    = init_temperature
+        no_improve     = 0
+        restart_count  = 0
+        iteration      = 0
+        total_iter     = 0
 
-        outer_iters = max_iterations // inner_iterations
-        if outer_iters == 0:
-            outer_iters = 1
+        # 重置权重
+        self.destroy_weights = [1.0] * len(self.destroy_ops)
+        self.repair_weights  = [1.0] * len(self.repair_ops)
 
-        for outer in range(outer_iters):
-            for inner in range(inner_iterations):
-                iter_idx = outer * inner_iterations + inner
+        destroy_names = [type(op).__name__ for op in self.destroy_ops]
+        repair_names  = [type(op).__name__ for op in self.repair_ops]
 
-                # ---- 重启逃脱机制：连续不改进时从最优解做大扰动后重置 ----
-                if no_improve >= no_improve_threshold:
-                    restart_count += 1
-                    print(f"Iter {iter_idx}: 触发重启 #{restart_count}（连续{no_improve}次未改进），"
-                          f"当前最优={best_profit:.2f}")
-                    # 从最优解出发，做一次较大规模的破坏->修复
-                    current_sol = copy.deepcopy(best_sol)
-                    self._sync_satellites(current_sol)
-                    restart_size = max(1, int(len(current_sol.task_id_to_scheduled) * 0.25))
-                    d_idx_r = self.rng.randint(0, len(self.destroy_ops) - 1)
-                    r_idx_r = self.rng.randint(0, len(self.repair_ops) - 1)
-                    ids_r = self.destroy_ops[d_idx_r].destroy(
-                        current_sol, restart_size, self.successor_map, self.rng)
-                    bank_r = []
-                    for tid in ids_r:
-                        st = current_sol.remove_task(tid)
-                        if st:
-                            self.satellites[st.satellite_id].remove_scheduled_task(tid)
-                            if hasattr(st, 'window') and st.window:
-                                interval = (st.start_time, st.end_time)
-                                if interval in st.window.occupied_intervals:
-                                    st.window.occupied_intervals.remove(interval)
-                            bank_r.append(st.demand_task)
-                    if bank_r:
-                        self.repair_ops[r_idx_r].repair(
-                            current_sol, bank_r, self.satellites, self.successor_map, self.rng)
-                    current_profit = current_sol.calculate_total_profit()
-                    # 重置温度（稍低于初始，防止完全退化）
-                    self.temperature = initial_temperature * (0.5 ** restart_count)
-                    no_improve = 0
-                    destroy_ratio = destroy_min_ratio
+        print("\n" + "=" * 65)
+        print("  ALNS 自适应大邻域搜索 启动")
+        print("=" * 65)
+        print(f"  初始收益       : {best_profit:.2f}")
+        print(f"  最大迭代次数   : {max_iterations}")
+        print(f"  段长           : {segment_size} 次/段")
+        print(f"  破坏规模       : [{min_remove}, {max_remove}]")
+        print(f"  初始温度/冷却  : {init_temperature} / {cooling_rate}")
+        print(f"  无改进上限     : {no_improve_threshold}  最大重启: {max_restarts}")
+        print(f"  破坏算子       : {destroy_names}")
+        print(f"  修复算子       : {repair_names}")
+        print("-" * 65)
 
-                # 在每次迭代前备份当前解状态（用于拒绝时回滚）
-                prev_sol = copy.deepcopy(current_sol)
-                prev_profit = current_profit
+        while restart_count <= max_restarts:
+            # ── 重置本段计数 ──
+            seg_destroy_scores = [0.0] * len(self.destroy_ops)
+            seg_repair_scores  = [0.0] * len(self.repair_ops)
+            seg_destroy_counts = [0]   * len(self.destroy_ops)
+            seg_repair_counts  = [0]   * len(self.repair_ops)
+            seg_accepted = 0
+            seg_rejected = 0
+            seg_metropolis = 0
+            seg_no = total_iter // segment_size + 1  # 当前段号
 
-                # 选择破坏和修复算子
-                d_idx = self._select_operator(self.destroy_weights)
-                r_idx = self._select_operator(self.repair_weights)
-                destroy_op = self.destroy_ops[d_idx]
-                repair_op = self.repair_ops[r_idx]
+            for _ in range(segment_size):
+                iteration  += 1
+                total_iter += 1
 
-                # 计数
-                self.destroy_counts[d_idx] += 1
-                self.repair_counts[r_idx] += 1
+                # ─ 1. 拍快照（用于回滚）──────────────────────
+                snap_windows = self._snapshot_windows()
+                snap_sol     = current_sol.clone()
+                # 同步卫星快照（拷贝 scheduled_tasks 列表）
+                snap_sat_tasks = {sat.sat_id: list(sat.scheduled_tasks)
+                                  for sat in self.satellites}
 
-                # 确定破坏数量
-                current_size = len(current_sol.task_id_to_scheduled)
-                remove_count = max(1, int(current_size * destroy_ratio))
-                remove_count = min(remove_count, current_size)
+                # ─ 2. 选择算子 ───────────────────────────────
+                di = self._select_operator(self.destroy_weights)
+                ri = self._select_operator(self.repair_weights)
+                seg_destroy_counts[di] += 1
+                seg_repair_counts[ri]  += 1
 
-                # ----- 破坏阶段 -----
-                to_remove_ids = destroy_op.destroy(current_sol, remove_count,
-                                                   self.successor_map, self.rng)
+                # ─ 3. 确定破坏规模（随迭代轻微随机化）────────
+                remove_count = self.rng.randint(min_remove, max_remove)
 
-                bank = []
-                for tid in to_remove_ids:
+                # ─ 4. 破坏 ───────────────────────────────────
+                to_remove = self.destroy_ops[di].destroy(
+                    current_sol, remove_count, self.successor_map, self.rng)
+
+                bank: List[Task] = []
+                for tid in to_remove:
                     st = current_sol.remove_task(tid)
-                    if st:
-                        sat = self.satellites[st.satellite_id]
-                        sat.remove_scheduled_task(tid)
-                        if hasattr(st, 'window') and st.window:
-                            interval = (st.start_time, st.end_time)
-                            if interval in st.window.occupied_intervals:
-                                st.window.occupied_intervals.remove(interval)
-                        bank.append(st.demand_task)
+                    if st is None:
+                        continue
+                    self.satellites[st.satellite_id].remove_scheduled_task(tid)
+                    if st.window is not None:
+                        interval = (st.start_time, st.end_time)
+                        if interval in st.window.occupied_intervals:
+                            st.window.occupied_intervals.remove(interval)
+                    bank.append(st.demand_task)
 
-                if not bank:
-                    continue
+                # ─ 5. 修复 ───────────────────────────────────
+                self.repair_ops[ri].repair(
+                    current_sol, bank, self.satellites, self.successor_map, self.rng)
 
-                # ----- 修复阶段 -----
-                repair_op.repair(current_sol, bank, self.satellites,
-                                 self.successor_map, self.rng)
+                new_profit = current_sol.total_profit
 
-                # 计算新解收益
-                new_profit = current_sol.calculate_total_profit()
-
-                # ----- 接受准则（带模拟退火）-----
-                accept = False
+                # ─ 6. Metropolis 接受准则 ─────────────────────
                 delta = new_profit - current_profit
+                reward = 0.0
 
-                if delta > 1e-6:
-                    accept = True
-                    self.destroy_scores[d_idx] += sigma_global
-                    self.repair_scores[r_idx] += sigma_global
-                elif new_profit >= best_profit - 1e-6:
-                    accept = True
-                    self.destroy_scores[d_idx] += sigma_global
-                    self.repair_scores[r_idx] += sigma_global
-                else:
-                    if self.temperature > 1e-10:
-                        prob = math.exp(delta / self.temperature)
-                        if self.rng.random() < prob:
-                            accept = True
-                            self.destroy_scores[d_idx] += sigma_bad
-                            self.repair_scores[r_idx] += sigma_bad
-
-                if accept:
-                    current_profit = new_profit
-                    if current_profit > best_profit + 1e-6:
-                        best_profit = current_profit
-                        best_sol = copy.deepcopy(current_sol)
-                        no_improve = 0
-                        print('好解，接受了')
-                        print(f"Iter {iter_idx}: ★ 新最优 profit = {best_profit:.2f}")
-                    else:
-                        print('虽然差但还是勉为其难接受了')
-                        no_improve += 1
-                else:
-                    # 拒绝：回滚到本次迭代前的备份（prev_sol），而非始终回滚到全局最优
-                    current_sol = prev_sol
-                    current_profit = prev_profit
+                if new_profit > best_profit:
+                    # 新全局最优
+                    best_profit = new_profit
+                    best_sol    = copy.deepcopy(current_sol)
+                    # 同步最优解的卫星状态快照（用于重启恢复）
                     self._sync_satellites(current_sol)
-                    no_improve += 1
-                    print('挺差的然后我也没接受')
+                    current_profit = new_profit
+                    no_improve     = 0
+                    reward         = score_s1
+                    seg_accepted  += 1
+                    print(f"    [iter={total_iter:>4} | 段{seg_no}] "
+                          f"★ 新全局最优: {best_profit:.2f}  "
+                          f"(D={destroy_names[di]:<22} R={repair_names[ri]})")
 
-                # 更新温度
-                self.temperature *= cooling_rate
+                elif delta > 0:
+                    # 接受改进解（比current好但非全局最优，理论上不会出现，
+                    # 因为全局最优一定是current最优，但保留作安全判断）
+                    current_profit = new_profit
+                    no_improve    += 1
+                    reward         = score_s2
+                    seg_accepted  += 1
 
-                # 动态调整破坏比例
-                if no_improve > 50:
-                    destroy_ratio = min(destroy_ratio * 1.02, destroy_max_ratio)
-                elif no_improve < 10:
-                    destroy_ratio = max(destroy_ratio * 0.98, destroy_min_ratio)
+                else:
+                    # Metropolis：以一定概率接受劣解
+                    if temperature > 1e-10:
+                        accept_prob = math.exp(delta / temperature)
+                    else:
+                        accept_prob = 0.0
 
-                # 定期更新算子权重
-                if (iter_idx + 1) % weight_update_frequency == 0:
-                    self._update_weights(self.destroy_weights, self.destroy_scores,
-                                         self.destroy_counts)
-                    self._update_weights(self.repair_weights, self.repair_scores,
-                                         self.repair_counts)
+                    if self.rng.random() < accept_prob:
+                        # 接受劣解
+                        current_profit = new_profit
+                        no_improve    += 1
+                        reward         = score_s3
+                        seg_metropolis += 1
+                    else:
+                        # 拒绝，精确回滚
+                        self._restore_windows(snap_windows)
+                        current_sol = snap_sol
+                        for sat in self.satellites:
+                            sat.scheduled_tasks = list(snap_sat_tasks[sat.sat_id])
+                            sat.invalidate_cache()
+                        no_improve    += 1
+                        seg_rejected  += 1
 
-            # 外循环结束
+                # ─ 7. 累积算子分数 ───────────────────────────
+                if reward > 0:
+                    seg_destroy_scores[di] += reward
+                    seg_repair_scores[ri]  += reward
 
-        print(f"优化结束：共触发重启 {restart_count} 次，最终最优收益 = {best_profit:.2f}")
+                # ─ 8. 降温 ───────────────────────────────────
+                temperature *= cooling_rate
+
+            # ── 段末：更新算子权重 ─────────────────────────────
+            for i in range(len(self.destroy_ops)):
+                if seg_destroy_counts[i] > 0:
+                    avg = seg_destroy_scores[i] / seg_destroy_counts[i]
+                else:
+                    avg = 0.0
+                self.destroy_weights[i] = (weight_decay * self.destroy_weights[i]
+                                           + (1 - weight_decay) * avg)
+                # 权重不低于0.01，防止某算子永远被排除
+                self.destroy_weights[i] = max(self.destroy_weights[i], 0.01)
+
+            for i in range(len(self.repair_ops)):
+                if seg_repair_counts[i] > 0:
+                    avg = seg_repair_scores[i] / seg_repair_counts[i]
+                else:
+                    avg = 0.0
+                self.repair_weights[i] = (weight_decay * self.repair_weights[i]
+                                          + (1 - weight_decay) * avg)
+                self.repair_weights[i] = max(self.repair_weights[i], 0.01)
+
+            # ── 段摘要输出 ─────────────────────────────────────
+            d_weight_str = "  ".join(
+                f"{destroy_names[i][:12]}:{self.destroy_weights[i]:.3f}"
+                for i in range(len(self.destroy_ops))
+            )
+            r_weight_str = "  ".join(
+                f"{repair_names[i][:12]}:{self.repair_weights[i]:.3f}"
+                for i in range(len(self.repair_ops))
+            )
+            print(f"  [段{seg_no:>3} 完成] iter={total_iter:>4} | "
+                  f"当前={current_profit:.2f}  最优={best_profit:.2f}  "
+                  f"T={temperature:.4f}  无改进={no_improve}")
+            print(f"           接受={seg_accepted}  Metropolis接受={seg_metropolis}  "
+                  f"拒绝={seg_rejected}")
+            print(f"           破坏权重: {d_weight_str}")
+            print(f"           修复权重: {r_weight_str}")
+
+            # ── 检查无改进终止条件 ─────────────────────────────
+            if no_improve >= no_improve_threshold:
+                restart_count += 1
+                if restart_count > max_restarts:
+                    print(f"  [重启{restart_count-1}] 无改进上限触发，重启次数耗尽，退出。")
+                    break
+
+                print(f"\n" + "-" * 65)
+                print(f"  [重启 {restart_count}/{max_restarts}] "
+                      f"连续 {no_improve} 次无改进，从最优解重启")
+                print(f"  当前最优收益 = {best_profit:.2f}  "
+                      f"重置温度 → {init_temperature * (0.5 ** restart_count):.4f}")
+                print("-" * 65)
+
+                # 从全局最优解重启
+                current_sol    = copy.deepcopy(best_sol)
+                current_profit = best_profit
+                no_improve     = 0
+
+                # 重建窗口占用状态
+                self._restore_windows_from_sol(current_sol)
+                self._sync_satellites(current_sol)
+
+                # 重置温度（稍微扰动避免陷入同一局部最优）
+                temperature = init_temperature * (0.5 ** restart_count)
+
+            # ── 检查最大总迭代次数 ─────────────────────────────
+            if total_iter >= max_iterations:
+                print(f"  达到最大迭代次数 {max_iterations}，退出。")
+                break
+
+        print("\n" + "=" * 65)
+        print("  ALNS 优化完成")
+        print("=" * 65)
+        print(f"  总迭代次数   : {total_iter}")
+        print(f"  重启次数     : {restart_count}")
+        print(f"  最终温度     : {temperature:.6f}")
+        print(f"  初始收益     : {initial_sol.total_profit:.2f}")
+        print(f"  最优收益     : {best_profit:.2f}  "
+              f"(提升 {best_profit - initial_sol.total_profit:.2f} / "
+              f"{(best_profit - initial_sol.total_profit) / initial_sol.total_profit * 100:.2f}%)")
+        d_weight_str = "  ".join(
+            f"{destroy_names[i][:14]}:{self.destroy_weights[i]:.3f}"
+            for i in range(len(self.destroy_ops))
+        )
+        r_weight_str = "  ".join(
+            f"{repair_names[i][:14]}:{self.repair_weights[i]:.3f}"
+            for i in range(len(self.repair_ops))
+        )
+        print(f"  最终破坏权重 : {d_weight_str}")
+        print(f"  最终修复权重 : {r_weight_str}")
+        print("=" * 65)
         return best_sol
+
+    # ── 辅助方法 ─────────────────────────────────────────────────
+
+    def _snapshot_windows(self) -> Dict[int, List]:
+        """对所有卫星的所有窗口拍占用快照，返回 {id(window): [占用列表副本]}"""
+        snap = {}
+        for sat in self.satellites:
+            for wlist in (sat.windows_seek, sat.windows_identify, sat.windows_track):
+                for w in wlist:
+                    snap[id(w)] = list(w.occupied_intervals)
+        return snap
+
+    def _restore_windows(self, snapshot: Dict[int, List]) -> None:
+        """用快照还原所有窗口的占用状态"""
+        for sat in self.satellites:
+            for wlist in (sat.windows_seek, sat.windows_identify, sat.windows_track):
+                for w in wlist:
+                    wid = id(w)
+                    if wid in snapshot:
+                        w.occupied_intervals = list(snapshot[wid])
+
+    def _restore_windows_from_sol(self, sol: Solution) -> None:
+        """
+        重启时使用：根据 sol 中的已调度任务，重建所有窗口的 occupied_intervals。
+        先清空所有窗口，再根据 ScheduledTask.window 重新占用。
+        """
+        # 清空
+        for sat in self.satellites:
+            for wlist in (sat.windows_seek, sat.windows_identify, sat.windows_track):
+                for w in wlist:
+                    w.occupied_intervals = []
+        # 重建
+        for sat_id, tasks in sol.satellite_schedules.items():
+            for st in tasks:
+                if st.window is not None:
+                    st.window.occupied_intervals.append((st.start_time, st.end_time))
+                    st.window.occupied_intervals.sort()
+
+    def _apply_destroy_repair(self, sol: Solution,
+                               remove_count: int, di: int, ri: int) -> None:
+        """重启时执行一次破坏+修复，直接修改 sol（不回滚）"""
+        to_remove = self.destroy_ops[di].destroy(
+            sol, remove_count, self.successor_map, self.rng)
+        bank = []
+        for tid in to_remove:
+            st = sol.remove_task(tid)
+            if st:
+                self.satellites[st.satellite_id].remove_scheduled_task(tid)
+                if st.window is not None:
+                    interval = (st.start_time, st.end_time)
+                    if interval in st.window.occupied_intervals:
+                        st.window.occupied_intervals.remove(interval)
+                bank.append(st.demand_task)
+        if bank:
+            self.repair_ops[ri].repair(
+                sol, bank, self.satellites, self.successor_map, self.rng)
 
     def _sync_satellites(self, sol: Solution):
         """将卫星的 scheduled_tasks 与 sol 同步（用于回滚后恢复卫星状态）"""
         for sat in self.satellites:
-            sat.scheduled_tasks = []
-            if sat.sat_id in sol.satellite_schedules:
-                sat.scheduled_tasks = list(sol.satellite_schedules[sat.sat_id])
+            # 深拷贝列表，避免与 sol 共享同一列表对象导致互相污染
+            sat.scheduled_tasks = list(sol.satellite_schedules.get(sat.sat_id, []))
             sat.invalidate_cache()
 
 # ---------- 使用示例 ----------
@@ -477,7 +615,7 @@ def run_alns_example():
         plan_duration=plan_duration,
         num_satellites=num_satellites
     )
-    print("初始解是:",init_sol)
+    print(f"初始解收益: {init_sol.total_profit:.2f}，调度任务数: {sum(len(v) for v in init_sol.satellite_schedules.values())}")
     # print_solution_summary(solution, satellites)
     # 可选：按船舶类型统计调度情况
     type_counts = {t: 0 for t in TaskType}
@@ -517,9 +655,19 @@ def run_alns_example():
     )
     # 运行优化
     best_solution = optimizer.run(
-        initial_solution=init_sol,
-        max_iterations=5000,
-        inner_iterations=100
+        initial_sol=init_sol,
+        max_iterations=3000,
+        segment_size=100,
+        min_remove=3,
+        max_remove=15,
+        init_temperature=50.0,
+        cooling_rate=0.998,
+        weight_decay=0.8,
+        score_s1=10.0,
+        score_s2=5.0,
+        score_s3=2.0,
+        no_improve_threshold=500,
+        max_restarts=3
     )
     print(f"优化完成，最优收益: {best_solution.total_profit:.2f}")
     

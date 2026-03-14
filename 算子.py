@@ -152,9 +152,9 @@ class GreedyProfitRepair(RepairHeu):
 
             for sat in satellites:
                 # 根据任务类型获取窗口列表
-                if task.task_type == "SEEK":
+                if task.task_type.value == "Seek":
                     windows = sat.windows_seek
-                elif task.task_type == "IDENTIFY":
+                elif task.task_type.value == "Identify":
                     windows = sat.windows_identify
                 else:
                     windows = sat.windows_track
@@ -203,6 +203,7 @@ class GreedyProfitRepair(RepairHeu):
                     start_time=best_start,
                     end_time=end_time
                 )
+                st.window = best_window                           # 记录窗口引用
                 best_sat.add_scheduled_task(st)                   # 更新卫星任务列表
                 solution.add_task(best_sat.sat_id, st)            # 加入解
                 added_profit += st.profit
@@ -471,6 +472,7 @@ class RegretRepair(RepairHeu):
                 start_time=b_start,
                 end_time=end_time
             )
+            st.window = b_win                   # 记录窗口引用
             b_sat.add_scheduled_task(st)
             solution.add_task(b_sat.sat_id, st)
             added_profit += st.profit
