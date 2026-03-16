@@ -53,10 +53,15 @@ def generate_ships_and_tasks(
         lat, lon = positions[i - 1]
         ships.append(Ship(ship_id=i, ship_type=st, latitude=lat, longitude=lon))
 
-    # --- 4. 为每艘船生成任务并建立依赖 ---
-    task_id_counter = 0  # 新增全局ID计数器
+    # --- 4. 为每艘船生成任务并建立依赖（按类型分阶段分配 task_id）---
+    # 用于暂存每艘船的 seek / identify 任务，供后续阶段建立依赖
+    ship_seek_tasks: List[Task] = []
+    ship_identify_tasks: List[Task] = []
+
+    task_id_counter = 0  # 全局 ID 计数器
+
+    # ---- 阶段一：为所有船生成 SEEK 任务 ----
     for ship in ships:
-        # ---- SEEK 任务 ----
         seek_task = Task(
             task_id=task_id_counter,
             freq=1,
@@ -64,11 +69,14 @@ def generate_ships_and_tasks(
             duration=60.0,
             min_interval=0.0,
             task_type=TaskType.SEEK,
-            dependency_list=[]  # 无依赖
+            dependency_list=[]
         )
         ship.tasks.append(seek_task)
-        task_id_counter+=1
-        # ---- IDENTIFY 任务（依赖于 SEEK） ----
+        ship_seek_tasks.append(seek_task)
+        task_id_counter += 1
+
+    # ---- 阶段二：为所有船生成 IDENTIFY 任务 ----
+    for ship, seek_task in zip(ships, ship_seek_tasks):
         identify_task = Task(
             task_id=task_id_counter,
             freq=1,
@@ -76,12 +84,14 @@ def generate_ships_and_tasks(
             duration=60.0,
             min_interval=0.0,
             task_type=TaskType.IDENTIFY,
-            dependency_list=[seek_task]  # 直接依赖 seek
+            dependency_list=[seek_task]
         )
-        task_id_counter += 1
         ship.tasks.append(identify_task)
+        ship_identify_tasks.append(identify_task)
+        task_id_counter += 1
 
-        # ---- 跟踪任务（仅B和C） ----
+    # ---- 阶段三：为所有船生成 TRACK 任务 ----
+    for ship, identify_task in zip(ships, ship_identify_tasks):
         if ship.ship_type == ShipType.TYPE_B:
             interval = 7200  # 2小时
             num_tracks = int(plan_duration / interval)
@@ -92,7 +102,7 @@ def generate_ships_and_tasks(
             num_tracks = 0
 
         prev_task = identify_task  # 第一个跟踪依赖 identify
-        for track_idx in range(1, num_tracks + 1):  # freq从1开始
+        for track_idx in range(1, num_tracks + 1):
             track_task = Task(
                 task_id=task_id_counter,
                 freq=track_idx,
@@ -100,11 +110,12 @@ def generate_ships_and_tasks(
                 duration=300.0,
                 min_interval=interval,
                 task_type=TaskType.TRACK,
-                dependency_list=[prev_task]  # 只依赖前一个
+                dependency_list=[prev_task]
             )
             track_task.prev_track_task = prev_task
             ship.tasks.append(track_task)
-            prev_task = track_task  # 更新为当前任务
+            prev_task = track_task
+            task_id_counter += 1
 
     return ships
 

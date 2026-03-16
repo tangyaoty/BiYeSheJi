@@ -10,26 +10,32 @@ from 算子 import (DestroyHeu, RandomDestroy, ProfitDestroy, TimeWindowDestroy,
                    RepairHeu, GreedyProfitRepair, RegretRepair)
 import math
 from typing import List, Dict, Tuple, Optional
-def insert_task_to_window(task: Task, window: TimeWindow) -> ScheduledTask:
+
+
+def insert_task_to_window(task: Task, window: TimeWindow,
+                          confirmed_start: float,
+                          L: float = None) -> ScheduledTask:
     """
-    极简版本：假设可行性已确认，直接计算并插入
+    将任务插入窗口，使用已经经过全部约束检查的 confirmed_start。
+    对 TRACK 任务，需传入期望开始时间 L，以计算时变收益。
     """
-    duration = task.duration
-    earliest_start = task.earliest_start
+    from Model import compute_track_profit
+    real_start = confirmed_start
+    real_end   = real_start + task.duration
 
-    # 靠边策略
-    if earliest_start <= window.start_time:
-        real_start = window.start_time  # 靠左
-    elif task.latest_start >= window.end_time:
-        real_start = window.end_time - duration  # 靠右
-    else:
-        real_start = earliest_start
+    # 安全共守：插入前再次确认窗口空闲（防止错误调用）
+    if not window.is_available(real_start, real_end):
+        raise ValueError(
+            f"插入冲突！任务{task.task_id} 窗口[{window.start_time},{window.end_time}) "
+            f"已占用区间{window.occupied_intervals} 与 [{real_start},{real_end}) 重叠"
+        )
 
-    real_end = real_start + duration
+    # 对 TRACK 任务：根据实际开始时间计算时变收益
+    if task.task_type == TaskType.TRACK and L is not None:
+        task.profit = compute_track_profit(real_start, L)
 
-    # 直接插入
     window.occupy(real_start, real_end)
-    task.real_end = real_end
+    task.real_end   = real_end
     task.if_scheduled = True
 
     st = ScheduledTask(
@@ -38,7 +44,7 @@ def insert_task_to_window(task: Task, window: TimeWindow) -> ScheduledTask:
         start_time=real_start,
         end_time=real_end
     )
-    st.window = window  # 记录窗口引用，供破坏阶段精确清理占用
+    st.window = window
     return st
 
 from 船和任务 import generate_ships_and_tasks   # 假设修正后的生成函数
@@ -72,99 +78,141 @@ def initial_solution(
     solution = Solution()
     sat_dict = {sat.sat_id: sat for sat in satellites}
 
-    # 4. 按船舶顺序处理任务（同一船舶内任务列表已按依赖顺序排列）
-    for ship in ships:
-        for task in ship.tasks:
-            # ---- 依赖检查 ----
-            # 所有依赖任务必须已在解中
-            deps_scheduled = all(
-                dep.task_id in solution.task_id_to_scheduled
-                for dep in task.dependency_list
-            )
-            if not deps_scheduled:
-                continue  # 依赖未完成，当前任务无法安排
+    # 4. 三阶段调度：先 SEEK → 再 IDENTIFY → 再 TRACK
+    #    每阶段遍历所有船舶，只处理对应类型的任务
+    for phase_type in (TaskType.SEEK, TaskType.IDENTIFY, TaskType.TRACK):
+        for ship in ships:
+            for task in ship.tasks:
+                if task.task_type != phase_type:
+                    continue
 
-            # ---- 计算任务的最早/最晚开始时间 ----
-            # 默认最早为0，最晚为周期结束减去任务时长
-            earliest = 0.0
-            latest = plan_duration - task.duration
+                # ---- 依赖检查 ----
+                deps_scheduled = all(
+                    dep.task_id in solution.task_id_to_scheduled
+                    for dep in task.dependency_list
+                )
+                if not deps_scheduled:
+                    continue  # 依赖未完成，当前任务无法安排
 
-            if task.task_type == TaskType.SEEK:
-                # SEEK 无特殊约束
-                pass
-            elif task.task_type == TaskType.IDENTIFY:
-                # IDENTIFY 必须在依赖（SEEK）结束后开始
-                dep = task.dependency_list[0]
-                dep_end = solution.task_id_to_scheduled[dep.task_id].end_time
-                earliest = max(earliest, dep_end)
-            else:  # TRACK
-                # TRACK 必须满足 C1 约束：开始时间 ∈ [expected-600, expected+600]
-                dep = task.dependency_list[0]  # 依赖即为前一个任务
-                prev_start = solution.task_id_to_scheduled[dep.task_id].start_time
-                expected = prev_start + task.min_interval  # 理想开始时间
-                earliest = max(earliest, dep.real_end, expected - 600)
-                latest = min(latest, expected + 600)
+                # ---- 计算任务的最早/最晚开始时间 ----
+                earliest = 0.0
+                latest = plan_duration - task.duration
+                L = None  # TRACK 任务的期望开始时间
 
-            # 若时间窗已无可能，跳过
-            if earliest > latest:
-                continue
-            task.earliest_start = earliest
-            task.latest_start = latest
-
-            # ---- 在所有卫星中寻找可用窗口 ----
-            best_start = float('inf')
-            best_sat_window = None  # 存储 (sat, window)
-
-            for sat in satellites:
-                # 根据任务类型获取对应窗口列表
                 if task.task_type == TaskType.SEEK:
-                    windows = sat.windows_seek
+                    pass  # SEEK 无特殊约束
                 elif task.task_type == TaskType.IDENTIFY:
-                    windows = sat.windows_identify
-                else:
-                    windows = sat.windows_track
+                    dep = task.dependency_list[0]
+                    dep_end = solution.task_id_to_scheduled[dep.task_id].end_time
+                    earliest = max(earliest, dep_end)
+                else:  # TRACK
+                    dep = task.dependency_list[0]
+                    dep_st = solution.task_id_to_scheduled[dep.task_id]
+                    prev_start = dep_st.start_time
+                    L = prev_start + task.min_interval  # 期望开始时间
+                    earliest = max(earliest, dep_st.end_time)  # 只限制在前序结束后开始
 
-                # 调用约束检查器过滤出符合类型、船舶、空闲、时间约束的窗口
-                valid_windows = ConstraintChecker.filter_by_window_type(task, windows)
+                # 若时间窗已无可能，跳过
+                if earliest > latest:
+                    continue
+                task.earliest_start = earliest
+                task.latest_start = latest
 
-                for window in valid_windows:
-                    # ---- 确定具体的开始时间（靠边策略） ----
-                    if task.earliest_start <= window.start_time:
-                        proposed_start = window.start_time
-                    elif task.latest_start >= window.end_time:
-                        proposed_start = window.end_time - task.duration
+                # ---- 在所有卫星中寻找可用窗口 ----
+                best_start = float('inf')
+                best_sat_window = None  # 存储 (sat, window)
+
+                for sat in satellites:
+                    if task.task_type == TaskType.SEEK:
+                        windows = sat.windows_seek
+                    elif task.task_type == TaskType.IDENTIFY:
+                        windows = sat.windows_identify
                     else:
-                        proposed_start = task.earliest_start
+                        windows = sat.windows_track
 
-                    # 确保开始时间产生的区间完全在窗口内
-                    if (proposed_start < window.start_time or
-                            proposed_start + task.duration > window.end_time):
-                        continue
+                    candidate_windows = [
+                        w for w in windows
+                        if w.ship_id == task.ship_id
+                        and w.end_time > earliest
+                        and w.start_time < latest + task.duration
+                    ]
 
-                    # 再次检查该时间段在窗口内是否空闲（防止filter_by_window_type只检查了最左点）
-                    if not window.is_available(proposed_start, proposed_start + task.duration):
-                        continue
-                        # 在确定 proposed_start 后，检查 C5
-                    if not ConstraintChecker.check_c5_no_overlap(sat, proposed_start,
-                                                                     proposed_start + task.duration):
-                        continue
-                    # 检查卫星单圈能耗约束（C2）
-                    if not ConstraintChecker.check_c2_orbit_energy(sat, task, proposed_start):
-                        continue
+                    for window in candidate_windows:
+                        free_intervals = window.get_free_intervals(
+                            query_start=earliest,
+                            query_end=min(window.end_time, latest + task.duration)
+                        )
+                        for free_s, free_e in free_intervals:
+                            if free_e - free_s < task.duration:
+                                continue
+                            proposed_start = max(free_s, earliest)
+                            if proposed_start + task.duration > free_e:
+                                continue
+                            if proposed_start > latest:
+                                continue
+                            # C3：依赖任务必须在当前任务开始前完成
+                            if not ConstraintChecker.check_c3_dependency(
+                                    task, proposed_start, solution):
+                                continue
+                            # C1：跨踪任务前序顺序检查
+                            if not ConstraintChecker.check_c1_track_window(
+                                    task, proposed_start, solution):
+                                continue
+                            if not ConstraintChecker.check_c5_no_overlap(
+                                    sat, proposed_start, proposed_start + task.duration):
+                                continue
+                            if not ConstraintChecker.check_c2_orbit_energy(
+                                    sat, task, proposed_start):
+                                continue
+                            if proposed_start < best_start:
+                                best_start = proposed_start
+                                best_sat_window = (sat, window)
+                            break  # 当前窗口已找到最早可行点
 
-                    # 选择最早开始时间对应的窗口
-                    if proposed_start < best_start:
-                        best_start = proposed_start
-                        best_sat_window = (sat, window)
-
-            # ---- 若找到可行窗口，调用 insert_task_to_window 插入 ----
-            if best_sat_window is not None:
-                sat, window = best_sat_window
-                st = insert_task_to_window(task, window)  # 此函数会占用窗口并返回 ScheduledTask
-                sat.add_scheduled_task(st)  # 更新卫星的调度列表（缓存失效）
-                solution.add_task(sat.sat_id, st)  # 将任务加入解
+                # ---- 若找到可行窗口，插入 ----
+                if best_sat_window is not None:
+                    sat, window = best_sat_window
+                    st = insert_task_to_window(task, window, confirmed_start=best_start, L=L)
+                    sat.add_scheduled_task(st)
+                    solution.add_task(sat.sat_id, st)
 
     return solution, satellites
+
+
+def compute_objective(solution: Solution, ships: list) -> Tuple[float, float, float]:
+    """
+    计算目标函数值 = 原始收益 - 惩罚。
+
+    惩罚规则：
+      - 搜索/识别阶段：每艘船若未被 SEEK 或未被 IDENTIFY，各惩罚 2
+      - 跟踪阶段：每个未被调度的 TRACK 任务，惩罚 3
+
+    返回 (objective, raw_profit, penalty)
+    """
+    scheduled_ids = set(solution.task_id_to_scheduled.keys())
+    raw_profit = solution.total_profit
+
+    penalty = 0.0
+    for ship in ships:
+        seek_done = False
+        identify_done = False
+        for task in ship.tasks:
+            if task.task_type == TaskType.SEEK:
+                if task.task_id in scheduled_ids:
+                    seek_done = True
+            elif task.task_type == TaskType.IDENTIFY:
+                if task.task_id in scheduled_ids:
+                    identify_done = True
+            elif task.task_type == TaskType.TRACK:
+                if task.task_id not in scheduled_ids:
+                    penalty += 3.0  # 每个未调度的 TRACK 任务惩罚 3
+        if not seek_done:
+            penalty += 2.0  # 未搜索惩罚
+        if not identify_done:
+            penalty += 2.0  # 未识别惩罚
+
+    objective = raw_profit - penalty
+    return objective, raw_profit, penalty
 
 def print_solution_summary(solution: Solution, satellites: list, plan_duration: float = 86400):
     """
@@ -216,10 +264,12 @@ class ALNSOptimizer:
     def __init__(self,
                  satellites: List[Satellite],
                  successor_map: Dict[int, List[int]],
+                 all_ships: list,
                  plan_duration: float = 86400,
                  random_seed: int = 42):
         self.satellites = satellites
         self.successor_map = successor_map
+        self.all_ships = all_ships  # 用于计算惩罚项
         self.plan_duration = plan_duration
         self.rng = random.Random(random_seed)
 
@@ -296,14 +346,17 @@ class ALNSOptimizer:
           - 每次迭代前拍窗口快照，拒绝时精确回滚
         """
         # ── 初始化 ──────────────────────────────────────────────
-        current_sol    = copy.deepcopy(initial_sol)
-        best_sol       = copy.deepcopy(initial_sol)
-        current_profit = current_sol.total_profit
-        best_profit    = current_profit
+        current_sol = copy.deepcopy(initial_sol)
+        best_sol    = copy.deepcopy(initial_sol)
 
         # 卫星状态同步到 current_sol
         self._sync_satellites(current_sol)
         self._restore_windows_from_sol(current_sol)
+
+        # 用目标函数（收益 - 惩罚）作为优化目标
+        init_obj, _, _  = compute_objective(current_sol, self.all_ships)
+        current_obj     = init_obj
+        best_obj        = init_obj
 
         temperature    = init_temperature
         no_improve     = 0
@@ -321,7 +374,7 @@ class ALNSOptimizer:
         print("\n" + "=" * 65)
         print("  ALNS 自适应大邻域搜索 启动")
         print("=" * 65)
-        print(f"  初始收益       : {best_profit:.2f}")
+        print(f"  初始目标函数值 : {best_obj:.2f}")
         print(f"  最大迭代次数   : {max_iterations}")
         print(f"  段长           : {segment_size} 次/段")
         print(f"  破坏规模       : [{min_remove}, {max_remove}]")
@@ -382,33 +435,32 @@ class ALNSOptimizer:
                 self.repair_ops[ri].repair(
                     current_sol, bank, self.satellites, self.successor_map, self.rng)
 
-                new_profit = current_sol.total_profit
+                new_obj, new_raw, new_penalty = compute_objective(current_sol, self.all_ships)
 
                 # ─ 6. Metropolis 接受准则 ─────────────────────
-                delta = new_profit - current_profit
+                delta = new_obj - current_obj
                 reward = 0.0
 
-                if new_profit > best_profit:
+                if new_obj > best_obj:
                     # 新全局最优
-                    best_profit = new_profit
-                    best_sol    = copy.deepcopy(current_sol)
+                    best_obj  = new_obj
+                    best_sol  = copy.deepcopy(current_sol)
                     # 同步最优解的卫星状态快照（用于重启恢复）
                     self._sync_satellites(current_sol)
-                    current_profit = new_profit
-                    no_improve     = 0
-                    reward         = score_s1
-                    seg_accepted  += 1
+                    current_obj = new_obj
+                    no_improve  = 0
+                    reward      = score_s1
+                    seg_accepted += 1
                     print(f"    [iter={total_iter:>4} | 段{seg_no}] "
-                          f"★ 新全局最优: {best_profit:.2f}  "
+                          f"★ 新全局最优: {best_obj:.2f}  (收益={new_raw:.2f}  惩罚={new_penalty:.2f})  "
                           f"(D={destroy_names[di]:<22} R={repair_names[ri]})")
 
                 elif delta > 0:
-                    # 接受改进解（比current好但非全局最优，理论上不会出现，
-                    # 因为全局最优一定是current最优，但保留作安全判断）
-                    current_profit = new_profit
-                    no_improve    += 1
-                    reward         = score_s2
-                    seg_accepted  += 1
+                    # 接受改进解
+                    current_obj = new_obj
+                    no_improve += 1
+                    reward      = score_s2
+                    seg_accepted += 1
 
                 else:
                     # Metropolis：以一定概率接受劣解
@@ -419,9 +471,9 @@ class ALNSOptimizer:
 
                     if self.rng.random() < accept_prob:
                         # 接受劣解
-                        current_profit = new_profit
-                        no_improve    += 1
-                        reward         = score_s3
+                        current_obj = new_obj
+                        no_improve += 1
+                        reward      = score_s3
                         seg_metropolis += 1
                     else:
                         # 拒绝，精确回滚
@@ -430,8 +482,8 @@ class ALNSOptimizer:
                         for sat in self.satellites:
                             sat.scheduled_tasks = list(snap_sat_tasks[sat.sat_id])
                             sat.invalidate_cache()
-                        no_improve    += 1
-                        seg_rejected  += 1
+                        no_improve += 1
+                        seg_rejected += 1
 
                 # ─ 7. 累积算子分数 ───────────────────────────
                 if reward > 0:
@@ -471,7 +523,7 @@ class ALNSOptimizer:
                 for i in range(len(self.repair_ops))
             )
             print(f"  [段{seg_no:>3} 完成] iter={total_iter:>4} | "
-                  f"当前={current_profit:.2f}  最优={best_profit:.2f}  "
+                  f"当前目标={current_obj:.2f}  最优目标={best_obj:.2f}  "
                   f"T={temperature:.4f}  无改进={no_improve}")
             print(f"           接受={seg_accepted}  Metropolis接受={seg_metropolis}  "
                   f"拒绝={seg_rejected}")
@@ -488,14 +540,14 @@ class ALNSOptimizer:
                 print(f"\n" + "-" * 65)
                 print(f"  [重启 {restart_count}/{max_restarts}] "
                       f"连续 {no_improve} 次无改进，从最优解重启")
-                print(f"  当前最优收益 = {best_profit:.2f}  "
+                print(f"  当前最优目标函数 = {best_obj:.2f}  "
                       f"重置温度 → {init_temperature * (0.5 ** restart_count):.4f}")
                 print("-" * 65)
 
                 # 从全局最优解重启
-                current_sol    = copy.deepcopy(best_sol)
-                current_profit = best_profit
-                no_improve     = 0
+                current_sol = copy.deepcopy(best_sol)
+                current_obj = best_obj
+                no_improve  = 0
 
                 # 重建窗口占用状态
                 self._restore_windows_from_sol(current_sol)
@@ -515,10 +567,10 @@ class ALNSOptimizer:
         print(f"  总迭代次数   : {total_iter}")
         print(f"  重启次数     : {restart_count}")
         print(f"  最终温度     : {temperature:.6f}")
-        print(f"  初始收益     : {initial_sol.total_profit:.2f}")
-        print(f"  最优收益     : {best_profit:.2f}  "
-              f"(提升 {best_profit - initial_sol.total_profit:.2f} / "
-              f"{(best_profit - initial_sol.total_profit) / initial_sol.total_profit * 100:.2f}%)")
+        init_obj_val, init_raw_val, init_pen_val = compute_objective(initial_sol, self.all_ships)
+        print(f"  初始目标函数 : {init_obj_val:.2f}  (收益={init_raw_val:.2f}  惩罚={init_pen_val:.2f})")
+        print(f"  最优目标函数 : {best_obj:.2f}  "
+              f"(提升 {best_obj - init_obj_val:.2f})")
         d_weight_str = "  ".join(
             f"{destroy_names[i][:14]}:{self.destroy_weights[i]:.3f}"
             for i in range(len(self.destroy_ops))
@@ -616,6 +668,16 @@ def run_alns_example():
         num_satellites=num_satellites
     )
     print(f"初始解收益: {init_sol.total_profit:.2f}，调度任务数: {sum(len(v) for v in init_sol.satellite_schedules.values())}")
+
+    # 计算初始解目标函数值
+    ships_for_obj = generate_ships_and_tasks(
+        csv_path=csv_path,
+        num_ships=num_ships,
+        plan_duration=plan_duration,
+        seed=42
+    )
+    init_obj, init_raw, init_penalty = compute_objective(init_sol, ships_for_obj)
+    print(f"初始解 目标函数 = {init_obj:.2f}  (收益={init_raw:.2f}  惩罚={init_penalty:.2f})")
     # print_solution_summary(solution, satellites)
     # 可选：按船舶类型统计调度情况
     type_counts = {t: 0 for t in TaskType}
@@ -642,6 +704,7 @@ def run_alns_example():
 
     # 构建后继映射（任务依赖关系）
     all_tasks = [task for ship in ships for task in ship.tasks]  # ships 需要从生成函数返回
+    all = [t.task_id for t in all_tasks]
     successor_map = {task.task_id: [] for task in all_tasks}
     for task in all_tasks:
         for dep in task.dependency_list:
@@ -650,6 +713,7 @@ def run_alns_example():
     optimizer = ALNSOptimizer(
         satellites=satellites,
         successor_map=successor_map,
+        all_ships=ships_for_obj,
         plan_duration=plan_duration,
         random_seed=42
     )
@@ -670,6 +734,8 @@ def run_alns_example():
         max_restarts=3
     )
     print(f"优化完成，最优收益: {best_solution.total_profit:.2f}")
+    best_obj, best_raw, best_penalty = compute_objective(best_solution, ships_for_obj)
+    print(f"最优解 目标函数 = {best_obj:.2f}  (收益={best_raw:.2f}  惩罚={best_penalty:.2f})")
     
     # ========== 可视化结果 ==========
     from visualization import visualize_solution

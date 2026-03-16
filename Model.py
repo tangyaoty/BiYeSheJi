@@ -3,7 +3,30 @@ from dataclasses import dataclass, field
 from typing import List, Dict, Tuple, Optional
 from enum import Enum
 import numpy as np
+import math
 from datetime import datetime, timedelta
+
+
+def compute_track_profit(t: float, L: float) -> float:
+    """
+    计算跟踪任务的时变收益。
+    t: 跟踪任务的实际开始时间
+    L: 期望开始时间（= 上一任务开始时间 + min_interval）
+    收益规则：
+      t < L-600        : R = 3 * t / (L - 600)   （线性增长，若 L-600<=0 则视为0）
+      L-600 <= t <= L+600: R = 3
+      t > L+600        : R = 3 * exp(-0.1 * (t - L - 600))
+    """
+    low = L - 600
+    high = L + 600
+    if t <= low:
+        if low <= 0:
+            return 0.0
+        return 3.0 * t / low
+    elif t <= high:
+        return 3.0
+    else:
+        return 3.0 * math.exp(-0.1 * (t - high))
 
 # --- 枚举定义 ---
 class ShipType(Enum):
@@ -122,7 +145,7 @@ class Satellite:
 
         self.sar_power_watts = 300  # 瓦
         self.orbit_period_minutes = 43200  # 12小时
-        self.max_imaging_time_per_orbit = 14400  # 4个小时 一圈可以用s
+        self.max_imaging_time_per_orbit = 30000  # 4个小时 一圈可以用s
         self.used_power = 0.0 #一开始还没用
 
         # === 新增：调度状态 ===
@@ -244,11 +267,12 @@ class Task:
 
         self.satellite = satellite
         if task_type==TaskType.SEEK:
-            self.profit = 1
+            self.profit = 2
         elif task_type==TaskType.IDENTIFY:
             self.profit = 2
         elif task_type==TaskType.TRACK:
-            self.profit = 3
+            # TRACK 的实际收益在调度时根据开始时间动态计算，此处初始化为 0
+            self.profit = 0
         #任务是否被观测
         self.if_scheduled = False
 
@@ -334,15 +358,42 @@ class Solution:
         return new_sol
     def calculate_total_profit(self) -> float:
         """
-        重新计算解的总收益
-        遍历所有ScheduledTask，累加profit
+        重新计算解的总收益（仅累加已调度任务的 profit，含时变 TRACK 收益）
         """
         total = 0.0
-        # 遍历所有卫星的任务列表
         for sat_id, tasks in self.satellite_schedules.items():
             for st in tasks:
                 total += st.profit
         return total
+
+    def calculate_objective(self, all_ships: list) -> float:
+        """
+        计算完整目标函数值：总收益 - 总惩罚
+
+        惩罚规则：
+          - 每艘船只的 SEEK 任务未被调度：惩罚 2
+          - 每艘船只的 IDENTIFY 任务未被调度：惩罚 2
+          - 每个 TRACK 任务未被调度：惩罚 3
+
+        参数：
+          all_ships: 所有船舶对象列表（含各船的所有 Task）
+        """
+        scheduled_ids = set(self.task_id_to_scheduled.keys())
+
+        total_revenue = self.calculate_total_profit()
+        total_penalty = 0.0
+
+        for ship in all_ships:
+            for task in ship.tasks:
+                if task.task_id not in scheduled_ids:
+                    if task.task_type.value == 'Seek':
+                        total_penalty += 2
+                    elif task.task_type.value == 'Identify':
+                        total_penalty += 2
+                    elif task.task_type.value == 'Track':
+                        total_penalty += 3
+
+        return total_revenue - total_penalty
 
 
 class ConstraintChecker:
@@ -423,7 +474,10 @@ class ConstraintChecker:
     @staticmethod
     def check_c1_track_window(task: Task, proposed_start: float,
                               solution: Solution) -> bool:
-        """C1: 跟踪任务时间窗约束"""
+        """C1: 跟踪任务时间窗约束（已放宽）
+        由于收益采用时变分段函数，超出 [L-600, L+600] 仅影响收益而不构成硬约束。
+        此处只保留：前序任务必须已调度，且当前任务在前序结束后开始。
+        """
         if task.task_type != TaskType.TRACK or not task.prev_track_task:
             return True
 
@@ -431,9 +485,8 @@ class ConstraintChecker:
         if prev.task_id not in solution.task_id_to_scheduled:
             return False  # 前序未调度
 
-        prev_start = solution.task_id_to_scheduled[prev.task_id].start_time
-        expected = prev_start + task.min_interval
-        return expected - 600 <= proposed_start <= expected + 600  #是否在这个范围内
+        prev_end = solution.task_id_to_scheduled[prev.task_id].end_time
+        return proposed_start >= prev_end  # 只要在前序结束后开始即可
 
     @staticmethod
     def check_c2_orbit_energy(satellite: Satellite, task: Task,

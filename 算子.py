@@ -1,7 +1,7 @@
 import random
 from abc import ABC, abstractmethod
 from typing import List, Set,Dict, Tuple, Optional
-from Model import Satellite,Solution,ScheduledTask,Task,ConstraintChecker
+from Model import Satellite,Solution,ScheduledTask,Task,ConstraintChecker,compute_track_profit
 
 #--------------------------破坏算子--------------------
 #dd
@@ -41,8 +41,7 @@ class RandomDestroy(DestroyHeu):
             to_remove.update(cluster)
             if len(to_remove) >= size_of_bank:
                 break
-        # 如果还不够，继续从剩余任务中随机补充（不考虑后继，但可能导致依赖缺失？但我们已经尽力了）？？？
-        # 为了简单，如果不够就返回当前收集的（可能略少）
+        # 如果还不够，继续从剩余任务中随机补充
         return list(to_remove)[:size_of_bank]
 
     def _collect_successors(self, start_tid: int, successor_map: Dict[int, List[int]],
@@ -128,8 +127,8 @@ class GreedyProfitRepair(RepairHeu):
 
     def repair(self, solution: Solution, bank: List[Task],satellites:List[Satellite],
                successor_map: Dict[int, List[int]], rng: random.Random) -> float:
-        # 按收益降序排序
-        bank.sort(key=lambda t: t.profit, reverse=True)
+        # 按收益降序排序（TRACK 任务用预估最大收益 3 参与排序）
+        bank.sort(key=lambda t: 3.0 if t.task_type.value == "Track" else t.profit, reverse=True)
         added_profit = 0.0
         i = 0
         while i < len(bank):
@@ -186,6 +185,14 @@ class GreedyProfitRepair(RepairHeu):
                         if cand_start > latest:
                             continue
 
+                        # C3：依赖任务必须在当前任务开始前完成
+                        if not ConstraintChecker.check_c3_dependency(
+                                task, cand_start, solution):
+                            continue
+                        # C1：跨踪任务前序顺序检查
+                        if not ConstraintChecker.check_c1_track_window(
+                                task, cand_start, solution):
+                            continue
                         # 检查卫星任务冲突 (C5)
                         if not ConstraintChecker.check_c5_no_overlap(
                                 sat, cand_start, cand_start + task.duration):
@@ -204,8 +211,22 @@ class GreedyProfitRepair(RepairHeu):
                         break  # 当前窗口已找到最早可行点，不再遍历后续空闲区间
 
             if best_sat is not None:
-                # 执行插入
+                # 执行插入（再次确认窗口空闲，防御性检查）
                 end_time = best_start + task.duration
+                if not best_window.is_available(best_start, end_time):
+                    i += 1
+                    continue
+                # TRACK 任务：计算时变收益并更新 task.profit
+                if task.task_type.value == "Track":
+                    if task.prev_track_task and task.prev_track_task.task_id in solution.task_id_to_scheduled:
+                        prev_st = solution.task_id_to_scheduled[task.prev_track_task.task_id]
+                        L = prev_st.start_time + task.min_interval
+                    elif task.dependency_list and task.dependency_list[0].task_id in solution.task_id_to_scheduled:
+                        dep_st = solution.task_id_to_scheduled[task.dependency_list[0].task_id]
+                        L = dep_st.start_time + task.min_interval
+                    else:
+                        L = best_start
+                    task.profit = compute_track_profit(best_start, L)
                 best_window.occupy(best_start, end_time)          # 占用窗口时间段
                 st = ScheduledTask(
                     demand_task=task,
@@ -239,19 +260,17 @@ class GreedyProfitRepair(RepairHeu):
             if dep_st:
                 earliest = max(earliest, dep_st.end_time)
 
-        # 跟踪任务特殊约束 (C1)
+        # 跨踪任务时间约束（C1 已放宽，只保留前序结束后开始）
         if task.task_type == "TRACK" and task.prev_track_task:
             prev_st = solution.task_id_to_scheduled.get(task.prev_track_task.task_id)
             if prev_st:
-                expected = prev_st.start_time + task.min_interval
-                earliest = max(earliest, expected - 600)
-                latest = min(latest, expected + 600)
+                earliest = max(earliest, prev_st.end_time)
 
         return earliest, latest
 
 
 # ============================================================
-# 新增破坏算子1：TimeWindowDestroy（时间窗集中破坏）
+# 新增破坏算儇1：TimeWindowDestroy
 # ============================================================
 class TimeWindowDestroy(DestroyHeu):
     """
@@ -446,13 +465,32 @@ class RegretRepair(RepairHeu):
                                 continue
                             if cand_start > latest:
                                 continue
+                            if not ConstraintChecker.check_c3_dependency(
+                                    task, cand_start, solution):
+                                continue
+                            if not ConstraintChecker.check_c1_track_window(
+                                    task, cand_start, solution):
+                                continue
                             if not ConstraintChecker.check_c5_no_overlap(
                                     sat, cand_start, cand_start + task.duration):
                                 continue
                             if not ConstraintChecker.check_c2_orbit_energy(
                                     sat, task, cand_start):
                                 continue
-                            candidates.append((task.profit, sat, window, cand_start))
+                            # TRACK 任务计算实际时变收益
+                            if task.task_type.value == "Track":
+                                if task.prev_track_task and task.prev_track_task.task_id in solution.task_id_to_scheduled:
+                                    prev_st_t = solution.task_id_to_scheduled[task.prev_track_task.task_id]
+                                    L_cand = prev_st_t.start_time + task.min_interval
+                                elif task.dependency_list and task.dependency_list[0].task_id in solution.task_id_to_scheduled:
+                                    dep_st_t = solution.task_id_to_scheduled[task.dependency_list[0].task_id]
+                                    L_cand = dep_st_t.start_time + task.min_interval
+                                else:
+                                    L_cand = cand_start
+                                cand_profit = compute_track_profit(cand_start, L_cand)
+                            else:
+                                cand_profit = task.profit
+                            candidates.append((cand_profit, sat, window, cand_start))
                             break  # 每个窗口取最早可行点即可
 
                 if not candidates:
@@ -483,6 +521,21 @@ class RegretRepair(RepairHeu):
             task = bank[best_task_idx]
             b_sat, b_win, b_start = best_task_insertion
             end_time = b_start + task.duration
+            # 安全验证：再次确认窗口空闲（防御性检查）
+            if not b_win.is_available(b_start, end_time):
+                bank.pop(best_task_idx)
+                continue
+            # TRACK 任务：插入前计算并更新 task.profit
+            if task.task_type.value == "Track":
+                if task.prev_track_task and task.prev_track_task.task_id in solution.task_id_to_scheduled:
+                    prev_st_r = solution.task_id_to_scheduled[task.prev_track_task.task_id]
+                    L_ins = prev_st_r.start_time + task.min_interval
+                elif task.dependency_list and task.dependency_list[0].task_id in solution.task_id_to_scheduled:
+                    dep_st_r = solution.task_id_to_scheduled[task.dependency_list[0].task_id]
+                    L_ins = dep_st_r.start_time + task.min_interval
+                else:
+                    L_ins = b_start
+                task.profit = compute_track_profit(b_start, L_ins)
             b_win.occupy(b_start, end_time)
             st = ScheduledTask(
                 demand_task=task,
@@ -509,11 +562,10 @@ class RegretRepair(RepairHeu):
             if dep_st:
                 earliest = max(earliest, dep_st.end_time)
 
+        # 跨踪任务时间约束（C1 已放宽，只保留前序结束后开始）
         if task.task_type.value == "Track" and task.prev_track_task:
             prev_st = solution.task_id_to_scheduled.get(task.prev_track_task.task_id)
             if prev_st:
-                expected = prev_st.start_time + task.min_interval
-                earliest = max(earliest, expected - 600)
-                latest = min(latest, expected + 600)
+                earliest = max(earliest, prev_st.end_time)
 
         return earliest, latest
