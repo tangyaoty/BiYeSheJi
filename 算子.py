@@ -159,13 +159,7 @@ class GreedyProfitRepair(RepairHeu):
                 else:
                     windows = sat.windows_track
 
-                # 按类型和船舶 ID 初步过滤（不做单点可行性检查）
-                candidate_windows = [
-                    w for w in windows
-                    if w.ship_id == task.ship_id
-                    and w.end_time > earliest
-                    and w.start_time < latest + task.duration
-                ]
+                candidate_windows = ConstraintChecker.filter_by_window_type(task, windows)
 
                 for window in candidate_windows:
                     # 枚举窗口内所有空闲区间（限制在任务时间约束范围内）
@@ -443,13 +437,7 @@ class RegretRepair(RepairHeu):
                     else:
                         windows = sat.windows_track
 
-                    # 按类型和船舶 ID 初步过滤
-                    candidate_windows = [
-                        w for w in windows
-                        if w.ship_id == task.ship_id
-                        and w.end_time > earliest
-                        and w.start_time < latest + task.duration
-                    ]
+                    candidate_windows = ConstraintChecker.filter_by_window_type(task, windows)
 
                     for window in candidate_windows:
                         # 枚举空闲区间，找所有可行开始时间

@@ -403,35 +403,23 @@ class ConstraintChecker:
 
     @staticmethod
     def filter_by_window_type(task: Task, windows: List[TimeWindow]) -> List[TimeWindow]:
-        """C7 + C8：按任务类型、船舶ID、时间过滤窗口，过滤掉不行的，剩下的是可以插入的"""
-        # 1. 第一步：按任务类型过滤窗口
-        if task.task_type == TaskType.SEEK:
-            type_windows = [w for w in windows if w.win_type == "SEEK"]
-        elif task.task_type == TaskType.IDENTIFY:
-            type_windows = [w for w in windows if w.win_type == "IDENTIFY"]
-        else:  # TRACK
-            type_windows = [w for w in windows if w.win_type == "TRACK"]
-        # 2. 第二步：按船舶ID过滤窗口（原C8逻辑）
-        ship_matched_windows = [w for w in type_windows if w.ship_id == task.ship_id]
-        # 3. 第三步：新增时间维度过滤（核心逻辑）
-        valid_time_windows = []
-        for window in ship_matched_windows:
-            # 任务最早开始时间 ≤ 窗口结束时间，且任务最晚开始时间 ≥ 窗口开始时间（有重叠可能）
-            if task.earliest_start > window.end_time or task.latest_start < window.start_time:
-                continue
-
-            feasible_start = max(window.start_time, task.earliest_start)
-            # 任务结束时间 = 可行开始时间 + 任务时长
-            feasible_end = feasible_start + task.duration
-            # 任务结束时间 ≤ min(窗口结束, 任务最晚开始 + 任务时长)
-            if feasible_end > min(window.end_time, task.latest_start + task.duration):
-                continue
-            # 验证该时间段在窗口中是空闲的（调用TimeWindow的is_available方法）
-            if window.is_available(feasible_start, feasible_end):
-                valid_time_windows.append(window)
-
-        # 返回最终过滤后的有效窗口
-        return valid_time_windows
+        """
+        候选窗口初筛：按船舶ID + 时间范围过滤。
+        调用方应已按任务类型取对应窗口列表（windows_seek/identify/track）。
+        返回的窗口列表仅保证时间范围有交叠可能，具体空闲区间由 get_free_intervals 验证。
+        参数：
+          task   —— 待调度任务（需要 earliest_start / latest_start 已赋値）
+          windows —— 对应类型的窗口列表
+        """
+        earliest = task.earliest_start
+        latest   = task.latest_start
+        duration = task.duration
+        return [
+            w for w in windows
+            if w.ship_id == task.ship_id
+            and w.end_time > earliest
+            and w.start_time < latest + duration
+        ]
 
     #我不想这么生成，计算量有点大，一步一步走，不如直接沿着最前面放进去，但是可以作为一个创新点
     """

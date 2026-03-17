@@ -130,12 +130,7 @@ def initial_solution(
                     else:
                         windows = sat.windows_track
 
-                    candidate_windows = [
-                        w for w in windows
-                        if w.ship_id == task.ship_id
-                        and w.end_time > earliest
-                        and w.start_time < latest + task.duration
-                    ]
+                    candidate_windows = ConstraintChecker.filter_by_window_type(task, windows)
 
                     for window in candidate_windows:
                         free_intervals = window.get_free_intervals(
