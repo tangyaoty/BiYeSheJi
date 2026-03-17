@@ -334,7 +334,7 @@ class ALNSOptimizer:
             convergence_window: int = 500,   # 收敛检测：连续多少次无全局最优更新才触发检测
             convergence_tol: float = 1e-4,   # 收敛检测：目标值相对改善低于此阈值认为已收敛
             target_accept_rate: float = 0.20, # 自适应温度目标接受率
-            max_iter_extension: int = 5000,   # 解持续改进时允许延伸的最大迭代次数总量
+            max_iter_extension: int = 8000,   # 解持续改进时允许延伸的最大迭代次数总量
             iter_extend_step: int = 500,      # 每次触发延伸时增加的迭代次数
             ) -> Solution:
         """
@@ -829,7 +829,7 @@ def run_alns_example():
         convergence_window=500,     # 连续 500 段无相对改善才触发收敛检测
         convergence_tol=1e-4,       # 相对改善阈值
         target_accept_rate=0.20,    # 目标接受率 20%
-        max_iter_extension=3000,    # 持续改进时最多额外延伸 3000 次迭代
+        max_iter_extension=8000,    # 持续改进时最多额外延伸 5000 次迭代
         iter_extend_step=500        # 每次触发延伸增加 500 次
     )
     print(f"优化完成，最优收益: {best_solution.total_profit:.2f}")
