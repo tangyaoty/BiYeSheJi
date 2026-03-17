@@ -320,7 +320,7 @@ class ALNSOptimizer:
     def run(self,
             initial_sol: Solution,
             max_iterations: int = 3000,
-            segment_size: int = 100,
+            initial_segment_size: int = 50,
             min_remove: int = 3,
             max_remove: int = 15,
             init_temperature: float = 50.0,
@@ -329,15 +329,22 @@ class ALNSOptimizer:
             score_s1: float = 10.0,   # 找到新全局最优
             score_s2: float = 5.0,    # 接受改进解（未更新全局最优）
             score_s3: float = 2.0,    # Metropolis准则接受劣解
-            no_improve_threshold: int = 500,
-            max_restarts: int = 3
+            no_improve_threshold: int = 1000,
+            max_restarts: int = 3,
+            convergence_window: int = 500,   # 收敛检测：连续多少次无全局最优更新才触发检测
+            convergence_tol: float = 1e-4,   # 收敛检测：目标值相对改善低于此阈值认为已收敛
+            target_accept_rate: float = 0.20, # 自适应温度目标接受率
+            max_iter_extension: int = 5000,   # 解持续改进时允许延伸的最大迭代次数总量
+            iter_extend_step: int = 500,      # 每次触发延伸时增加的迭代次数
             ) -> Solution:
         """
-        ALNS 主循环：
+        ALNS 主循环（增强版）：
           - 轮盘赌选算子
-          - Metropolis SA 接受准则
+          - Metropolis SA 接受准则 + 自适应温度调节（根据接受率自动调整降温速率）
+          - 重启时引入随机扰动而非简单重置温度
           - 按段更新算子权重：w_i ← λ * w_i + (1-λ) * score_i/count_i
-          - 连续 no_improve_threshold 次无改进触发重启，重启达 max_restarts 次则终止
+          - 动态段长：前期短段快速适应，后期长段稳定收敛；并根据接受率实时微调
+          - 终止条件：最大迭代次数 / 无改进重启次数耗尽 / 目标值收敛（仅在有持续改善时不提前终止）
           - 每次迭代前拍窗口快照，拒绝时精确回滚
         """
         # ── 初始化 ──────────────────────────────────────────────
@@ -354,10 +361,24 @@ class ALNSOptimizer:
         best_obj        = init_obj
 
         temperature    = init_temperature
+        current_cooling_rate = cooling_rate  # 自适应降温速率（可动态调整）
         no_improve     = 0
         restart_count  = 0
         iteration      = 0
         total_iter     = 0
+
+        # ── 动态段长相关 ─────────────────────────────────────────
+        segment_size   = initial_segment_size          # 当前段长
+        seg_size_min   = max(20, initial_segment_size // 2)
+        seg_size_max   = initial_segment_size * 4
+
+        # ── 收敛检测相关 ─────────────────────────────────────────
+        best_obj_history: List[float] = []   # 记录每段结束时的 best_obj
+        converged      = False
+
+        # ── 动态迭代延伸相关 ──────────────────────────────────────
+        extended_iters = 0          # 已累计延伸的迭代次数
+        last_best_at_iter_check = best_obj  # 上次迭代上限检查时的最优值
 
         # 重置权重
         self.destroy_weights = [1.0] * len(self.destroy_ops)
@@ -367,14 +388,17 @@ class ALNSOptimizer:
         repair_names  = [type(op).__name__ for op in self.repair_ops]
 
         print("\n" + "=" * 65)
-        print("  ALNS 自适应大邻域搜索 启动")
+        print("  ALNS 自适应大邻域搜索 启动（增强版）")
         print("=" * 65)
         print(f"  初始目标函数值 : {best_obj:.2f}")
         print(f"  最大迭代次数   : {max_iterations}")
-        print(f"  段长           : {segment_size} 次/段")
+        print(f"  初始段长       : {initial_segment_size}（动态范围 [{seg_size_min}, {seg_size_max}]）")
         print(f"  破坏规模       : [{min_remove}, {max_remove}]")
         print(f"  初始温度/冷却  : {init_temperature} / {cooling_rate}")
         print(f"  无改进上限     : {no_improve_threshold}  最大重启: {max_restarts}")
+        print(f"  收敛检测窗口   : {convergence_window} 次，容差: {convergence_tol}")
+        print(f"  目标接受率     : {target_accept_rate:.0%}")
+        print(f"  迭代延伸上限   : +{max_iter_extension}（步长 {iter_extend_step} 次/次）")
         print(f"  破坏算子       : {destroy_names}")
         print(f"  修复算子       : {repair_names}")
         print("-" * 65)
@@ -385,10 +409,11 @@ class ALNSOptimizer:
             seg_repair_scores  = [0.0] * len(self.repair_ops)
             seg_destroy_counts = [0]   * len(self.destroy_ops)
             seg_repair_counts  = [0]   * len(self.repair_ops)
-            seg_accepted = 0
-            seg_rejected = 0
+            seg_accepted   = 0
+            seg_rejected   = 0
             seg_metropolis = 0
-            seg_no = total_iter // segment_size + 1  # 当前段号
+            seg_no = total_iter // max(segment_size, 1) + 1  # 当前段号
+            seg_best_obj_at_start = best_obj  # 记录本段开始时的最优目标展
 
             for _ in range(segment_size):
                 iteration  += 1
@@ -486,7 +511,7 @@ class ALNSOptimizer:
                     seg_repair_scores[ri]  += reward
 
                 # ─ 8. 降温 ───────────────────────────────────
-                temperature *= cooling_rate
+                temperature *= current_cooling_rate
 
             # ── 段末：更新算子权重 ─────────────────────────────
             for i in range(len(self.destroy_ops)):
@@ -508,6 +533,50 @@ class ALNSOptimizer:
                                           + (1 - weight_decay) * avg)
                 self.repair_weights[i] = max(self.repair_weights[i], 0.01)
 
+            # ── 自适应温度调节（根据段内接受率调整降温速率）────
+            seg_total_evals = seg_accepted + seg_rejected
+            if seg_total_evals > 0:
+                actual_accept_rate = seg_accepted / seg_total_evals
+                # 若接受率过高（搜索太随机），加速降温；过低（搜索太贪婪），减缓降温
+                if actual_accept_rate > target_accept_rate * 1.5:
+                    current_cooling_rate = min(0.9999, current_cooling_rate * 1.002)
+                elif actual_accept_rate < target_accept_rate * 0.5:
+                    current_cooling_rate = max(0.990, current_cooling_rate * 0.998)
+                else:
+                    # 缓慢向基准冷却速率靠拢
+                    current_cooling_rate = 0.9 * current_cooling_rate + 0.1 * cooling_rate
+            else:
+                actual_accept_rate = 0.0
+
+            # ── 动态段长调整 ──────────────────────────────────────
+            # 前期（总进度 < 30%）：短段快速适应；后期：长段稳定收敛
+            progress = total_iter / max_iterations  # 搜索进度 [0,1]
+            # 基础段长随进度线性增长（前期短、后期长）
+            base_seg_size = int(seg_size_min + (seg_size_max - seg_size_min) * progress)
+            # 根据接受率微调：接受率低说明探索不足，缩短段长加快反应
+            if seg_total_evals > 0:
+                if actual_accept_rate < target_accept_rate * 0.4:
+                    # 接受率极低，缩短段长更频繁更新权重
+                    segment_size = max(seg_size_min, int(base_seg_size * 0.7))
+                elif actual_accept_rate > target_accept_rate * 2.0:
+                    # 接受率极高，延长段长减少权重更新噪声
+                    segment_size = min(seg_size_max, int(base_seg_size * 1.3))
+                else:
+                    segment_size = base_seg_size
+            else:
+                segment_size = base_seg_size
+
+            # ── 收敛检测（目标值收敛）────────────────────────────
+            best_obj_history.append(best_obj)
+            if len(best_obj_history) >= convergence_window:
+                # 取最近 convergence_window 段的首尾最优值对比
+                window_start_obj = best_obj_history[-convergence_window]
+                relative_improvement = (best_obj - window_start_obj) / (abs(window_start_obj) + 1e-9)
+                if relative_improvement < convergence_tol:
+                    converged = True
+                else:
+                    converged = False  # 仍有改善，不终止
+
             # ── 段摘要输出 ─────────────────────────────────────
             d_weight_str = "  ".join(
                 f"{destroy_names[i][:12]}:{self.destroy_weights[i]:.3f}"
@@ -519,11 +588,16 @@ class ALNSOptimizer:
             )
             print(f"  [段{seg_no:>3} 完成] iter={total_iter:>4} | "
                   f"当前目标={current_obj:.2f}  最优目标={best_obj:.2f}  "
-                  f"T={temperature:.4f}  无改进={no_improve}")
-            print(f"           接受={seg_accepted}  Metropolis接受={seg_metropolis}  "
-                  f"拒绝={seg_rejected}")
+                  f"T={temperature:.4f}  冷却率={current_cooling_rate:.5f}  无改进={no_improve}")
+            print(f"下段段长={segment_size}")
             print(f"           破坏权重: {d_weight_str}")
             print(f"           修复权重: {r_weight_str}")
+
+            # ── 检查收敛终止条件（仅在无持续改善时触发）─────────
+            if converged and no_improve >= convergence_window:
+                print(f"  [收敛终止] 连续 {convergence_window} 段目标值相对改善 < {convergence_tol:.1e}，"
+                      f"且已连续 {no_improve} 次无改进，终止搜索。")
+                break
 
             # ── 检查无改进终止条件 ─────────────────────────────
             if no_improve >= no_improve_threshold:
@@ -532,29 +606,53 @@ class ALNSOptimizer:
                     print(f"  [重启{restart_count-1}] 无改进上限触发，重启次数耗尽，退出。")
                     break
 
+                # 重启温度：基础指数衰减 + 随机扰动（在 ±30% 范围内随机化，避免每次陷入相同局部最优）
+                base_restart_temp = init_temperature * (0.5 ** restart_count)
+                perturb_factor = 1.0 + self.rng.uniform(-0.3, 0.3)
+                restart_temp = base_restart_temp * perturb_factor
+                # 同时重置降温速率为接近基准值（加入小随机扰动）
+                cooling_perturb = 1.0 + self.rng.uniform(-0.001, 0.001)
+                current_cooling_rate = cooling_rate * cooling_perturb
+
                 print(f"\n" + "-" * 65)
                 print(f"  [重启 {restart_count}/{max_restarts}] "
                       f"连续 {no_improve} 次无改进，从最优解重启")
-                print(f"  当前最优目标函数 = {best_obj:.2f}  "
-                      f"重置温度 → {init_temperature * (0.5 ** restart_count):.4f}")
+                print(f"  当前最优目标函数是  {best_obj:.2f}  "
+                      f"重置温度 → {restart_temp:.4f}  "
+                      f"（基础={base_restart_temp:.4f}，扰动因子={perturb_factor:.3f}）")
                 print("-" * 65)
 
                 # 从全局最优解重启
                 current_sol = copy.deepcopy(best_sol)
                 current_obj = best_obj
                 no_improve  = 0
+                converged   = False   # 重启后重置收敛标志
+                best_obj_history.clear()  # 清空收敛历史，重新计数
 
                 # 重建窗口占用状态
                 self._restore_windows_from_sol(current_sol)
                 self._sync_satellites(current_sol)
 
-                # 重置温度（稍微扰动避免陷入同一局部最优）
-                temperature = init_temperature * (0.5 ** restart_count)
+                # 应用随机扰动温度
+                temperature = restart_temp
 
-            # ── 检查最大总迭代次数 ─────────────────────────────
-            if total_iter >= max_iterations:
-                print(f"  达到最大迭代次数 {max_iterations}，退出。")
-                break
+            # ── 检查最大总迭代次数（支持动态延伸）─────────────
+            if total_iter >= max_iterations + extended_iters:
+                # 本段内有新全局最优更新，且延伸总量未耗尽，则自动延伸
+                if best_obj > seg_best_obj_at_start and extended_iters < max_iter_extension:
+                    extend_amount = min(iter_extend_step,
+                                       max_iter_extension - extended_iters)
+                    extended_iters += extend_amount
+                    print(f"  [迭代延伸] 本段最优目标改善: {seg_best_obj_at_start:.2f} → {best_obj:.2f}，"
+                          f"延伸 {extend_amount} 次 "
+                          f"（已延伸总量 {extended_iters}/{max_iter_extension}，"
+                          f"新上限 {max_iterations + extended_iters}）")
+                else:
+                    if extended_iters > 0:
+                        print(f"  达到最大迭代次数 {max_iterations}（+延伸 {extended_iters}），退出。")
+                    else:
+                        print(f"  达到最大迭代次数 {max_iterations}，退出。")
+                    break
 
         print("\n" + "=" * 65)
         print("  ALNS 优化完成")
@@ -562,6 +660,7 @@ class ALNSOptimizer:
         print(f"  总迭代次数   : {total_iter}")
         print(f"  重启次数     : {restart_count}")
         print(f"  最终温度     : {temperature:.6f}")
+        print(f"  最终冷却速率 : {current_cooling_rate:.6f}")
         init_obj_val, init_raw_val, init_pen_val = compute_objective(initial_sol, self.all_ships)
         print(f"  初始目标函数 : {init_obj_val:.2f}  (收益={init_raw_val:.2f}  惩罚={init_pen_val:.2f})")
         print(f"  最优目标函数 : {best_obj:.2f}  "
@@ -715,8 +814,8 @@ def run_alns_example():
     # 运行优化
     best_solution = optimizer.run(
         initial_sol=init_sol,
-        max_iterations=3000,
-        segment_size=100,
+        max_iterations=3000, #改了一下（3000）
+        initial_segment_size=50,    # 动态段长起点，会随进度自动扩大
         min_remove=3,
         max_remove=15,
         init_temperature=50.0,
@@ -726,7 +825,12 @@ def run_alns_example():
         score_s2=5.0,
         score_s3=2.0,
         no_improve_threshold=500,
-        max_restarts=3
+        max_restarts=3,
+        convergence_window=500,     # 连续 500 段无相对改善才触发收敛检测
+        convergence_tol=1e-4,       # 相对改善阈值
+        target_accept_rate=0.20,    # 目标接受率 20%
+        max_iter_extension=3000,    # 持续改进时最多额外延伸 3000 次迭代
+        iter_extend_step=500        # 每次触发延伸增加 500 次
     )
     print(f"优化完成，最优收益: {best_solution.total_profit:.2f}")
     best_obj, best_raw, best_penalty = compute_objective(best_solution, ships_for_obj)
