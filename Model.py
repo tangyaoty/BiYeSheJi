@@ -4,6 +4,7 @@ from typing import List, Dict, Tuple, Optional
 from enum import Enum
 import numpy as np
 import math
+import random
 from datetime import datetime, timedelta
 
 
@@ -266,12 +267,15 @@ class Task:
             self.dependency_list = dependency_list
 
         self.satellite = satellite
+        # ±20% 随机扰动系数，范围 [0.8, 1.2]
+        self.profit_scale: float = random.uniform(0.8, 1.2)
         if task_type==TaskType.SEEK:
-            self.profit = 2
+            self.profit = round(2 * self.profit_scale, 4)
         elif task_type==TaskType.IDENTIFY:
-            self.profit = 2
+            self.profit = round(2 * self.profit_scale, 4)
         elif task_type==TaskType.TRACK:
             # TRACK 的实际收益在调度时根据开始时间动态计算，此处初始化为 0
+            # profit_scale 将在 compute_track_profit 结果上乘以，峰值范围 [2.4, 3.6]
             self.profit = 0
         #任务是否被观测
         self.if_scheduled = False

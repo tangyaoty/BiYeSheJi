@@ -128,7 +128,7 @@ class GreedyProfitRepair(RepairHeu):
     def repair(self, solution: Solution, bank: List[Task],satellites:List[Satellite],
                successor_map: Dict[int, List[int]], rng: random.Random) -> float:
         # 按收益降序排序（TRACK 任务用预估最大收益 3 参与排序）
-        bank.sort(key=lambda t: 3.0 if t.task_type.value == "Track" else t.profit, reverse=True)
+        bank.sort(key=lambda t: 3.0 * t.profit_scale if t.task_type.value == "Track" else t.profit, reverse=True)
         added_profit = 0.0
         i = 0
         while i < len(bank):
@@ -220,7 +220,7 @@ class GreedyProfitRepair(RepairHeu):
                         L = dep_st.start_time + task.min_interval
                     else:
                         L = best_start
-                    task.profit = compute_track_profit(best_start, L)
+                    task.profit = compute_track_profit(best_start, L) * task.profit_scale
                 best_window.occupy(best_start, end_time)          # 占用窗口时间段
                 st = ScheduledTask(
                     demand_task=task,
