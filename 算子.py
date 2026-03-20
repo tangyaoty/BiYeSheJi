@@ -151,13 +151,8 @@ class GreedyProfitRepair(RepairHeu):
             best_start = None
 
             for sat in satellites:
-                # 根据任务类型获取窗口列表
-                if task.task_type.value == "Seek":
-                    windows = sat.windows_seek
-                elif task.task_type.value == "Identify":
-                    windows = sat.windows_identify
-                else:
-                    windows = sat.windows_track
+                # 统一使用 sat.windows
+                windows = sat.windows
 
                 candidate_windows = ConstraintChecker.filter_by_window_type(task, windows)
 
@@ -430,12 +425,7 @@ class RegretRepair(RepairHeu):
                 # 枚举所有可行插入位置，按 profit/duration 降序取前 k 个
                 candidates = []
                 for sat in satellites:
-                    if task.task_type.value == "Seek":
-                        windows = sat.windows_seek
-                    elif task.task_type.value == "Identify":
-                        windows = sat.windows_identify
-                    else:
-                        windows = sat.windows_track
+                    windows = sat.windows
 
                     candidate_windows = ConstraintChecker.filter_by_window_type(task, windows)
 

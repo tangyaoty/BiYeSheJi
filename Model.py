@@ -130,19 +130,11 @@ class Satellite:
     def __init__(
         self,
         sat_id: int,
-        # 轨道参数（简化）
-        # 能源约束
-        windows_seek: List[TimeWindow],
-        windows_identify: List[TimeWindow],
-        windows_track: List[TimeWindow],
-        # 已规划的消耗（通常从0开始）
-
+        windows: List[TimeWindow],
     ):
 
         self.sat_id = sat_id
-        self.windows_seek = windows_seek
-        self.windows_identify = windows_identify
-        self.windows_track = windows_track
+        self.windows = windows          # 统一的可见时间窗口列表（不区分任务类型）
 
         self.sar_power_watts = 300  # 瓦
         self.orbit_period_minutes = 43200  # 12小时
@@ -409,7 +401,7 @@ class ConstraintChecker:
     def filter_by_window_type(task: Task, windows: List[TimeWindow]) -> List[TimeWindow]:
         """
         候选窗口初筛：按船舶ID + 时间范围过滤。
-        调用方应已按任务类型取对应窗口列表（windows_seek/identify/track）。
+        调用方应已按任务类型取对应窗口列表（sat.windows）。
         返回的窗口列表仅保证时间范围有交叠可能，具体空闲区间由 get_free_intervals 验证。
         参数：
           task   —— 待调度任务（需要 earliest_start / latest_start 已赋値）

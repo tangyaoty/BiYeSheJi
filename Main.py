@@ -123,12 +123,7 @@ def initial_solution(
                 best_sat_window = None  # 存储 (sat, window)
 
                 for sat in satellites:
-                    if task.task_type == TaskType.SEEK:
-                        windows = sat.windows_seek
-                    elif task.task_type == TaskType.IDENTIFY:
-                        windows = sat.windows_identify
-                    else:
-                        windows = sat.windows_track
+                    windows = sat.windows
 
                     candidate_windows = ConstraintChecker.filter_by_window_type(task, windows)
 
@@ -684,19 +679,17 @@ class ALNSOptimizer:
         """对所有卫星的所有窗口拍占用快照，返回 {id(window): [占用列表副本]}"""
         snap = {}
         for sat in self.satellites:
-            for wlist in (sat.windows_seek, sat.windows_identify, sat.windows_track):
-                for w in wlist:
-                    snap[id(w)] = list(w.occupied_intervals)
+            for w in sat.windows:
+                snap[id(w)] = list(w.occupied_intervals)
         return snap
 
     def _restore_windows(self, snapshot: Dict[int, List]) -> None:
         """用快照还原所有窗口的占用状态"""
         for sat in self.satellites:
-            for wlist in (sat.windows_seek, sat.windows_identify, sat.windows_track):
-                for w in wlist:
-                    wid = id(w)
-                    if wid in snapshot:
-                        w.occupied_intervals = list(snapshot[wid])
+            for w in sat.windows:
+                wid = id(w)
+                if wid in snapshot:
+                    w.occupied_intervals = list(snapshot[wid])
 
     def _restore_windows_from_sol(self, sol: Solution) -> None:
         """
@@ -705,9 +698,8 @@ class ALNSOptimizer:
         """
         # 清空
         for sat in self.satellites:
-            for wlist in (sat.windows_seek, sat.windows_identify, sat.windows_track):
-                for w in wlist:
-                    w.occupied_intervals = []
+            for w in sat.windows:
+                w.occupied_intervals = []
         # 重建
         for sat_id, tasks in sol.satellite_schedules.items():
             for st in tasks:
