@@ -209,6 +209,172 @@ def compute_objective(solution: Solution, ships: list, satellites: list = None) 
     objective = raw_profit + bonus
     return objective, raw_profit, bonus
 
+
+def compute_load_std(solution: Solution, satellites: List[Satellite]) -> float:
+    """
+    计算负载均衡目标：12 颗卫星任务总时长的标准差（秒）。
+
+    每颗卫星的"负载"定义为其所有已调度任务的持续时间之和。
+    标准差越小表示负载越均衡（目标：最小化）。
+    """
+    loads = []
+    for sat in satellites:
+        # 取 solution 中该卫星的调度任务（与 sat.scheduled_tasks 同步）
+        tasks = solution.satellite_schedules.get(sat.sat_id, [])
+        total_duration = sum(st.end_time - st.start_time for st in tasks)
+        loads.append(total_duration)
+    if not loads:
+        return 0.0
+    mean_load = sum(loads) / len(loads)
+    variance = sum((l - mean_load) ** 2 for l in loads) / len(loads)
+    return math.sqrt(variance)
+
+
+def compute_objectives_mo(solution: Solution, ships: list,
+                           satellites: List[Satellite]) -> Tuple[float, float]:
+    """
+    计算多目标向量：
+      obj1 = -(原始收益 + 组合奖励 + 卫星全覆盖奖励)  → 最小化（即最大化收益）
+      obj2 = 负载标准差                                → 最小化
+
+    返回 (obj1, obj2)，两个目标均为越小越好。
+    """
+    objective, _, _ = compute_objective(solution, ships, satellites)
+    obj1 = -objective   # 取负，统一为最小化
+    obj2 = compute_load_std(solution, satellites)
+    return obj1, obj2
+
+
+# ──────────────────────────────────────────────────────────────
+#  Pareto 支配与档案管理
+# ──────────────────────────────────────────────────────────────
+
+def dominates(obj_a: Tuple[float, float], obj_b: Tuple[float, float]) -> bool:
+    """
+    判断 obj_a 是否支配 obj_b（加权词典序，收益绝对优先）。
+
+    目标：obj1 = -收益，obj2 = 负载标准差（均最小化）。
+
+    支配规则（收益绝对优先）：
+      1. 若收益差距 ≥ 3：收益更优（obj_a[0] < obj_b[0] - 3）则支配，否则不支配。
+         → 只要收益差距明显，无需看负载。
+      2. 若收益差距 < 3：进入"收益接近"阶段，转而看负载标准差。
+         - 负载差距 ≥ 10：负载明显更优（obj_a[1] < obj_b[1] - 10）则支配，否则不支配。
+           → 负载有明显优势且收益接近，以负载打破平局。
+         - 负载差距 < 10：进入"都接近"阶段，再看收益。
+           若收益严格更优（obj_a[0] < obj_b[0]）则支配，否则不支配。
+           → 都不明显时，任何收益提升都算支配。
+
+    效果：
+      - 收益优先级绝对（差 3+ 即可确定）
+      - 收益接近时（< 3），负载若差 10+ 可逆转
+      - 都接近时（收益 < 3，负载 < 10），收益胜出
+    """
+    revenue_diff = obj_b[0] - obj_a[0]   # > 0 表示 a 收益更优
+    load_diff    = obj_b[1] - obj_a[1]   # > 0 表示 a 负载更优
+
+    # 规则 1：收益差距 ≥ 3，收益优先
+    if revenue_diff >= 3:
+        return True   # a 收益明显更优，支配
+    # 收益相等或更差，但差距 >= 3，则不支配
+    if revenue_diff <= -3:
+        return False  # a 收益更差，绝不支配
+
+    # 收益差距 < 3，进入规则 2：看负载
+    if load_diff >= 30:
+        return True   # a 负载明显更优，支配
+    if load_diff <= -30:
+        return False  # a 负载明显更差，不支配
+
+    # 负载差距也 < 10，进入规则 3：再看收益
+    if revenue_diff > 0:
+        return True   # a 收益仍更优（即使只差一点），支配
+    else:
+        return False  # a 收益相等或更差，不支配
+
+
+class ParetoArchive:
+    """
+    Pareto 外部档案：存储当前非支配解集合。
+    超出容量时按拥挤距离裁剪（目标空间中最拥挤的解被删除）。
+    """
+
+    def __init__(self, max_size: int = 100):
+        self.max_size = max_size
+        # 每条记录：(solution_clone, (obj1, obj2))
+        self.entries: List[Tuple[Solution, Tuple[float, float]]] = []
+
+    def try_add(self, sol: Solution, objs: Tuple[float, float]) -> bool:
+        """
+        尝试将解加入档案。
+        - 若档案中有解支配 sol，则不加入，返回 False。
+        - 否则移除被 sol 支配的解，加入 sol，并在超容时裁剪，返回 True。
+        """
+        # 检查是否被档案中某解支配
+        for _, arch_objs in self.entries:
+            if dominates(arch_objs, objs):
+                return False  # 被支配，不加入
+
+        # 移除档案中被 sol 支配的解
+        self.entries = [(s, o) for s, o in self.entries if not dominates(objs, o)]
+
+        # 加入新解（深拷贝，避免后续修改污染档案）
+        self.entries.append((copy.deepcopy(sol), objs))
+
+        # 超容裁剪：删除拥挤距离最小的解
+        if len(self.entries) > self.max_size:
+            self._trim_by_crowding()
+
+        return True
+
+    def _crowding_distances(self) -> List[float]:
+        """计算档案中每个解的拥挤距离（两目标维度）。"""
+        n = len(self.entries)
+        if n <= 2:
+            return [float('inf')] * n
+
+        distances = [0.0] * n
+
+        for dim in range(2):  # obj1, obj2
+            vals = [self.entries[i][1][dim] for i in range(n)]
+            order = sorted(range(n), key=lambda i: vals[i])
+            # 边界解拥挤距离设为无穷大
+            distances[order[0]] = float('inf')
+            distances[order[-1]] = float('inf')
+            range_val = vals[order[-1]] - vals[order[0]]
+            if range_val < 1e-12:
+                continue
+            for k in range(1, n - 1):
+                distances[order[k]] += (vals[order[k + 1]] - vals[order[k - 1]]) / range_val
+
+        return distances
+
+    def _trim_by_crowding(self):
+        """删除拥挤距离最小的解，直到档案大小满足上限。"""
+        while len(self.entries) > self.max_size:
+            dists = self._crowding_distances()
+            # 找拥挤距离最小的索引（若有平局，随机打破）
+            min_dist = min(dists)
+            candidates = [i for i, d in enumerate(dists) if d == min_dist]
+            remove_idx = candidates[0]
+            self.entries.pop(remove_idx)
+
+    def random_solution(self, rng: random.Random) -> Tuple[Solution, Tuple[float, float]]:
+        """从档案中随机选取一个解。"""
+        idx = rng.randint(0, len(self.entries) - 1)
+        return self.entries[idx]
+
+    def best_by_obj1(self) -> Tuple[Solution, Tuple[float, float]]:
+        """返回 obj1（负收益）最小的解，即收益最大的解。"""
+        return min(self.entries, key=lambda e: e[1][0])
+
+    def size(self) -> int:
+        return len(self.entries)
+
+    def pareto_objs(self) -> List[Tuple[float, float]]:
+        """返回档案中所有解的目标值列表 [(obj1, obj2), ...]。"""
+        return [objs for _, objs in self.entries]
+
 def print_solution_summary(solution: Solution, satellites: list, plan_duration: float = 86400):
     """
     打印解的摘要：总收益、各卫星任务数及任务明细（包含船舶ID），
@@ -254,21 +420,32 @@ def print_solution_summary(solution: Solution, satellites: list, plan_duration: 
     print("=" * 70)
 
 
-# ---------- ALNS 主类 ----------
-class ALNSOptimizer:
+# ---------- MOALNS 主类（多目标自适应大邻域搜索）----------
+class MOALNSOptimizer:
+    """
+    多目标 ALNS（MOALNS）：
+      目标1：最大化收益（含奖励）
+      目标2：最小化卫星负载标准差（均衡性）
+
+    核心数据结构：
+      - archive（ParetoArchive）：存储非支配解集（近似 Pareto 前沿）
+      - current_sol：当前迭代解，从档案随机选取或沿用
+    """
+
     def __init__(self,
                  satellites: List[Satellite],
                  successor_map: Dict[int, List[int]],
                  all_ships: list,
-                 plan_duration: float =86100,
+                 plan_duration: float = 86100,
+                 archive_max_size: int = 100,
                  random_seed: int = 42):
         self.satellites = satellites
         self.successor_map = successor_map
-        self.all_ships = all_ships  # 用于计算惩罚项
+        self.all_ships = all_ships
         self.plan_duration = plan_duration
         self.rng = random.Random(random_seed)
 
-        # 初始化算子池（破坏：随机 / 低收益 / 时间窗集中 / 船链路；修复：贪心 / 遗憾值）
+        # 初始化算子池
         self.destroy_ops = [
             RandomDestroy(),
             ProfitDestroy(),
@@ -282,158 +459,132 @@ class ALNSOptimizer:
 
         # 算子权重和分数
         self.destroy_weights = [1.0] * len(self.destroy_ops)
-        self.repair_weights = [1.0] * len(self.repair_ops)
-        self.destroy_scores = [0.0] * len(self.destroy_ops)
-        self.repair_scores = [0.0] * len(self.repair_ops)
-        self.destroy_counts = [0] * len(self.destroy_ops)
-        self.repair_counts = [0] * len(self.repair_ops)
+        self.repair_weights  = [1.0] * len(self.repair_ops)
 
-        # 温度参数
+        # Pareto 档案
+        self.archive = ParetoArchive(max_size=archive_max_size)
+
+        # 温度参数（SA 接受准则，用于互不支配时的随机接受）
         self.temperature = 1.0
 
-    def _select_operator(self, weights: List[float]) -> int: #输出算子的标号
+    def _select_operator(self, weights: List[float]) -> int:
         """轮盘赌选择算子索引"""
         total = sum(weights)
         if total <= 0:
-            return self.rng.randint(0, len(weights)-1)
+            return self.rng.randint(0, len(weights) - 1)
         r = self.rng.random() * total
         cum = 0.0
         for i, w in enumerate(weights):
             cum += w
             if r <= cum:
                 return i
-        return len(weights)-1
+        return len(weights) - 1
 
     def _update_weights(self, weights: List[float], scores: List[float],
-                         counts: List[int], decay: float = 0.8):
-        """更新算子权重（使用反应式机制）"""
+                        counts: List[int], decay: float = 0.8):
+        """更新算子权重（反应式机制）"""
         for i in range(len(weights)):
             if counts[i] > 0:
-                # 使用平均分数更新
                 weights[i] = weights[i] * decay + (1 - decay) * (scores[i] / counts[i])
             else:
                 weights[i] = weights[i] * decay
-            # 重置分数和计数
             scores[i] = 0.0
             counts[i] = 0
 
     def run(self,
             initial_sol: Solution,
-            max_iterations: int = 3000,
+            max_iterations: int = 5000,
             initial_segment_size: int = 50,
             min_remove: int = 3,
             max_remove: int = 15,
             init_temperature: float = 50.0,
             cooling_rate: float = 0.998,
             weight_decay: float = 0.8,
-            score_s1: float = 10.0,   # 找到新全局最优
-            score_s2: float = 5.0,    # 接受改进解（未更新全局最优）
-            score_s3: float = 2.0,    # Metropolis准则接受劣解
-            no_improve_threshold: int = 1000,
+            score_s1: float = 10.0,   # 新解加入档案且支配当前解（当前解被更新）
+            score_s2: float = 6.0,    # 新解加入档案（但当前解未被替换）
+            score_s3: float = 2.0,    # SA 概率接受（互不支配）
+            no_improve_threshold: int = 500,
             max_restarts: int = 5,
-            convergence_window: int = 500,   # 收敛检测：连续多少次无全局最优更新才触发检测
-            convergence_tol: float = 1e-4,   # 收敛检测：目标值相对改善低于此阈值认为已收敛
-            target_accept_rate: float = 0.20, # 自适应温度目标接受率
-            max_iter_extension: int = 8000,   # 解持续改进时允许延伸的最大迭代次数总量
-            iter_extend_step: int = 500,      # 每次触发延伸时增加的迭代次数
-            ) -> Solution:
+            archive_refresh_interval: int = 50,   # 每隔多少次迭代从档案重新选当前解
+            ) -> Tuple['ParetoArchive', dict]:
         """
-        ALNS 主循环（增强版）：
-          - 轮盘赌选算子
-          - Metropolis SA 接受准则 + 自适应温度调节（根据接受率自动调整降温速率）
-          - 重启时引入随机扰动而非简单重置温度
-          - 按段更新算子权重：w_i ← λ * w_i + (1-λ) * score_i/count_i
-          - 动态段长：前期短段快速适应，后期长段稳定收敛；并根据接受率实时微调
-          - 终止条件：最大迭代次数 / 无改进重启次数耗尽 / 目标值收敛（仅在有持续改善时不提前终止）
-          - 每次迭代前拍窗口快照，拒绝时精确回滚
+        MOALNS 主循环：
+          1. 选择破坏/修复算子（轮盘赌）
+          2. 破坏当前解 → 修复 → 得到邻域解
+          3. 计算新解双目标值 (obj1, obj2)
+          4. 更新 Pareto 档案
+          5. 决定是否接受新解为当前解：
+             - 新解支配当前解 → 接受
+             - 当前解支配新解 → 拒绝
+             - 互不支配       → SA 概率接受
+          6. 按段更新算子权重
+          7. 终止：最大迭代次数 / 无档案更新重启耗尽
         """
         # ── 初始化 ──────────────────────────────────────────────
+        self._sync_satellites(initial_sol)
+        self._restore_windows_from_sol(initial_sol)
+
+        init_objs = compute_objectives_mo(initial_sol, self.all_ships, self.satellites)
+        self.archive.try_add(initial_sol, init_objs)
+
         current_sol = copy.deepcopy(initial_sol)
-        best_sol    = copy.deepcopy(initial_sol)
+        current_objs = init_objs
 
-        # 卫星状态同步到 current_sol
-        self._sync_satellites(current_sol)
-        self._restore_windows_from_sol(current_sol)
-
-        # 用目标函数（收益 + 奖励）作为优化目标
-        init_obj, _, _  = compute_objective(current_sol, self.all_ships, self.satellites)
-        current_obj     = init_obj
-        best_obj        = init_obj
-
-        temperature    = init_temperature
-        current_cooling_rate = cooling_rate  # 自适应降温速率（可动态调整）
-        no_improve     = 0
-        restart_count  = 0
-        iteration      = 0
-        total_iter     = 0
-
-        # ── 动态段长相关 ─────────────────────────────────────────
-        segment_size   = initial_segment_size          # 当前段长
-        seg_size_min   = max(20, initial_segment_size // 2)
-        seg_size_max   = initial_segment_size * 4
-
-        # ── 收敛检测相关 ─────────────────────────────────────────
-        best_obj_history: List[float] = []   # 记录每段结束时的 best_obj
-        converged      = False
-
-        # ── 动态迭代延伸相关 ──────────────────────────────────────
-        extended_iters = 0          # 已累计延伸的迭代次数
-        last_best_at_iter_check = best_obj  # 上次迭代上限检查时的最优值
-
-        # 重置权重
         self.destroy_weights = [1.0] * len(self.destroy_ops)
         self.repair_weights  = [1.0] * len(self.repair_ops)
+
+        temperature = init_temperature
+        no_improve  = 0    # 档案自上次更新后的迭代次数
+        restart_count = 0
+        total_iter  = 0
+
+        # 动态段长
+        seg_size_min = max(20, initial_segment_size // 2)
+        seg_size_max = initial_segment_size * 4
+        segment_size = initial_segment_size
 
         destroy_names = [type(op).__name__ for op in self.destroy_ops]
         repair_names  = [type(op).__name__ for op in self.repair_ops]
 
-        # 迭代历史记录（用于绘图）
-        history_iter: List[int]   = []   # 迭代编号
-        history_obj:  List[float] = []   # 每次迭代的当前 best_obj
-        history_cov:  List[float] = []   # 每次迭代的任务覆盖率
-        # 计算总任务数（不含重复）
-        _all_task_ids = set()
-        for ship in self.all_ships:
-            for task in ship.tasks:
-                _all_task_ids.add(task.task_id)
-        _total_tasks = max(len(_all_task_ids), 1)  # 防止除以0
+        # 历史记录（绘图用）
+        history_iter: List[int]   = []
+        history_obj1: List[float] = []   # 档案中最大收益（-obj1）
+        history_obj2: List[float] = []   # 档案中最小标准差（obj2）
+        history_archive_size: List[int] = []
 
-        print("\n" + "=" * 65)
-        print("  ALNS 自适应大邻域搜索 启动（增强版）")
-        print("=" * 65)
-        print(f"  初始目标函数值 : {best_obj:.2f}")
-        print(f"  最大迭代次数   : {max_iterations}")
-        print(f"  初始段长       : {initial_segment_size}（动态范围 [{seg_size_min}, {seg_size_max}]）")
-        print(f"  破坏规模       : [{min_remove}, {max_remove}]")
-        print(f"  初始温度/冷却  : {init_temperature} / {cooling_rate}")
-        print(f"  无改进上限     : {no_improve_threshold}  最大重启: {max_restarts}")
-        print(f"  收敛检测窗口   : {convergence_window} 次，容差: {convergence_tol}")
-        print(f"  目标接受率     : {target_accept_rate:.0%}")
-        print(f"  迭代延伸上限   : +{max_iter_extension}（步长 {iter_extend_step} 次/次）")
-        print(f"  破坏算子       : {destroy_names}")
-        print(f"  修复算子       : {repair_names}")
-        print("-" * 65)
+        # 总任务数（覆盖率统计用）
+        _all_task_ids = {t.task_id for ship in self.all_ships for t in ship.tasks}
+        _total_tasks  = max(len(_all_task_ids), 1)
+
+        print("\n" + "=" * 70)
+        print("  MOALNS 多目标自适应大邻域搜索 启动")
+        print("=" * 70)
+        print(f"  初始解收益目标  : {-init_objs[0]:.2f}")
+        print(f"  初始负载标准差  : {init_objs[1]:.2f}")
+        print(f"  档案容量上限    : {self.archive.max_size}")
+        print(f"  最大迭代次数    : {max_iterations}")
+        print(f"  初始段长        : {initial_segment_size}")
+        print(f"  初始温度/冷却   : {init_temperature} / {cooling_rate}")
+        print(f"  无改进上限/重启 : {no_improve_threshold} / {max_restarts}")
+        print(f"  破坏算子        : {destroy_names}")
+        print(f"  修复算子        : {repair_names}")
+        print("-" * 70)
 
         while restart_count <= max_restarts:
-            # ── 重置本段计数 ──
             seg_destroy_scores = [0.0] * len(self.destroy_ops)
             seg_repair_scores  = [0.0] * len(self.repair_ops)
             seg_destroy_counts = [0]   * len(self.destroy_ops)
             seg_repair_counts  = [0]   * len(self.repair_ops)
-            seg_accepted   = 0
-            seg_rejected   = 0
-            seg_metropolis = 0
-            seg_no = total_iter // max(segment_size, 1) + 1  # 当前段号
-            seg_best_obj_at_start = best_obj  # 记录本段开始时的最优目标展
+            seg_accepted = seg_rejected = seg_metropolis = 0
+            archive_updated_in_seg = False
+            seg_no = total_iter // max(segment_size, 1) + 1
 
             for _ in range(segment_size):
-                iteration  += 1
                 total_iter += 1
 
-                # ─ 1. 拍快照（用于回滚）──────────────────────
-                snap_windows = self._snapshot_windows()
-                snap_sol     = current_sol.clone()
-                # 同步卫星快照（拷贝 scheduled_tasks 列表）
+                # ─ 1. 快照（回滚用）────────────────────────────
+                snap_windows   = self._snapshot_windows()
+                snap_sol       = current_sol.clone()
                 snap_sat_tasks = {sat.sat_id: list(sat.scheduled_tasks)
                                   for sat in self.satellites}
 
@@ -443,10 +594,8 @@ class ALNSOptimizer:
                 seg_destroy_counts[di] += 1
                 seg_repair_counts[ri]  += 1
 
-                # ─ 3. 确定破坏规模（随迭代轻微随机化）────────
+                # ─ 3. 破坏 ───────────────────────────────────
                 remove_count = self.rng.randint(min_remove, max_remove)
-
-                # ─ 4. 破坏 ───────────────────────────────────
                 to_remove = self.destroy_ops[di].destroy(
                     current_sol, remove_count, self.successor_map, self.rng)
 
@@ -462,238 +611,173 @@ class ALNSOptimizer:
                             st.window.occupied_intervals.remove(interval)
                     bank.append(st.demand_task)
 
-                # ─ 5. 修复 ───────────────────────────────────
+                # ─ 4. 修复 ───────────────────────────────────
                 self.repair_ops[ri].repair(
                     current_sol, bank, self.satellites, self.successor_map, self.rng)
 
-                new_obj, new_raw, new_bonus = compute_objective(current_sol, self.all_ships, self.satellites)
+                new_objs = compute_objectives_mo(current_sol, self.all_ships, self.satellites)
 
-                # ─ 6. Metropolis 接受准则 ─────────────────────
-                delta = new_obj - current_obj
+                # ─ 5. 更新 Pareto 档案 ───────────────────────
+                added_to_archive = self.archive.try_add(current_sol, new_objs)
+                if added_to_archive:
+                    no_improve = 0
+                    archive_updated_in_seg = True
+
+                # ─ 6. 决定是否接受新解为当前解 ───────────────
                 reward = 0.0
+                new_dom_cur = dominates(new_objs, current_objs)
+                cur_dom_new = dominates(current_objs, new_objs)
 
-                if new_obj > best_obj:
-                    # 新全局最优
-                    best_obj  = new_obj
-                    best_sol  = copy.deepcopy(current_sol)
-                    # 同步最优解的卫星状态快照（用于重启恢复）
-                    self._sync_satellites(current_sol)
-                    current_obj = new_obj
-                    no_improve  = 0
-                    reward      = score_s1
+                if new_dom_cur:
+                    # 新解支配当前解 → 直接接受
+                    current_objs = new_objs
                     seg_accepted += 1
+                    reward = score_s1 if added_to_archive else score_s2
                     print(f"    [iter={total_iter:>4} | 段{seg_no}] "
-                          f"★ 新全局最优: {best_obj:.2f}  (收益={new_raw:.2f}  奖励={new_bonus:.2f})  "
+                          f"★ 支配接受: obj1={-new_objs[0]:.2f}  obj2={new_objs[1]:.2f}  "
+                          f"档案={self.archive.size()}  "
                           f"(D={destroy_names[di]:<22} R={repair_names[ri]})")
-
-                elif delta > 0:
-                    # 接受改进解
-                    current_obj = new_obj
+                elif cur_dom_new:
+                    # 当前解支配新解 → 拒绝，回滚
+                    self._restore_windows(snap_windows)
+                    current_sol  = snap_sol
+                    for sat in self.satellites:
+                        sat.scheduled_tasks = list(snap_sat_tasks[sat.sat_id])
+                        sat.invalidate_cache()
                     no_improve += 1
-                    reward      = score_s2
-                    seg_accepted += 1
-
+                    seg_rejected += 1
+                    if added_to_archive:
+                        reward = score_s2
                 else:
-                    # Metropolis：以一定概率接受劣解
+                    # 互不支配 → SA 概率接受
+                    # 用 obj1 差值作为 SA 判据（以收益目标为主驱动力）
+                    delta = -(new_objs[0] - current_objs[0])   # 正值=收益提升
                     if temperature > 1e-10:
-                        accept_prob = math.exp(delta / temperature)
+                        accept_prob = math.exp(delta / temperature) if delta < 0 else 1.0
                     else:
-                        accept_prob = 0.0
+                        accept_prob = 1.0 if delta >= 0 else 0.0
 
                     if self.rng.random() < accept_prob:
-                        # 接受劣解
-                        current_obj = new_obj
-                        no_improve += 1
-                        reward      = score_s3
+                        current_objs = new_objs
+                        seg_accepted += 1
                         seg_metropolis += 1
+                        reward = score_s3 if added_to_archive else 0.0
                     else:
-                        # 拒绝，精确回滚
                         self._restore_windows(snap_windows)
-                        current_sol = snap_sol
+                        current_sol  = snap_sol
                         for sat in self.satellites:
                             sat.scheduled_tasks = list(snap_sat_tasks[sat.sat_id])
                             sat.invalidate_cache()
                         no_improve += 1
                         seg_rejected += 1
+                        if added_to_archive:
+                            reward = score_s2
 
-                # ─ 7. 累积算子分数 ───────────────────────────
+                # ─ 7. 累积算子分数 ────────────────────────────
                 if reward > 0:
                     seg_destroy_scores[di] += reward
                     seg_repair_scores[ri]  += reward
 
-                # ─ 8. 降温 ───────────────────────────────────
-                temperature *= current_cooling_rate
+                # ─ 8. 降温 ────────────────────────────────────
+                temperature *= cooling_rate
 
-                # ─ 9. 记录迭代历史 ────────────────────────────────
+                # ─ 9. 定期从档案重新选当前解（增加多样性）─────
+                if total_iter % archive_refresh_interval == 0 and self.archive.size() > 0:
+                    arch_sol, arch_objs = self.archive.random_solution(self.rng)
+                    current_sol  = copy.deepcopy(arch_sol)
+                    current_objs = arch_objs
+                    self._restore_windows_from_sol(current_sol)
+                    self._sync_satellites(current_sol)
+
+                # ─ 10. 记录历史 ──────────────────────────────
                 history_iter.append(total_iter)
-                history_obj.append(best_obj)
-                _best_sched_ids = set(best_sol.task_id_to_scheduled.keys())
-                history_cov.append(len(_best_sched_ids) / _total_tasks * 100.0)
+                best_entry = self.archive.best_by_obj1()
+                history_obj1.append(-best_entry[1][0])   # 最大收益
+                history_obj2.append(best_entry[1][1])     # 最小标准差对应的解
+                history_archive_size.append(self.archive.size())
 
-            # ── 段末：更新算子权重 ─────────────────────────────
+            # ── 段末：更新算子权重 ───────────────────────────────
             for i in range(len(self.destroy_ops)):
-                if seg_destroy_counts[i] > 0:
-                    avg = seg_destroy_scores[i] / seg_destroy_counts[i]
-                else:
-                    avg = 0.0
-                self.destroy_weights[i] = (weight_decay * self.destroy_weights[i]
-                                           + (1 - weight_decay) * avg)
-                # 权重不低于0.01，防止某算子永远被排除
-                self.destroy_weights[i] = max(self.destroy_weights[i], 0.01)
-
+                avg = seg_destroy_scores[i] / seg_destroy_counts[i] if seg_destroy_counts[i] > 0 else 0.0
+                self.destroy_weights[i] = max(0.01,
+                    weight_decay * self.destroy_weights[i] + (1 - weight_decay) * avg)
             for i in range(len(self.repair_ops)):
-                if seg_repair_counts[i] > 0:
-                    avg = seg_repair_scores[i] / seg_repair_counts[i]
-                else:
-                    avg = 0.0
-                self.repair_weights[i] = (weight_decay * self.repair_weights[i]
-                                          + (1 - weight_decay) * avg)
-                self.repair_weights[i] = max(self.repair_weights[i], 0.01)
+                avg = seg_repair_scores[i] / seg_repair_counts[i] if seg_repair_counts[i] > 0 else 0.0
+                self.repair_weights[i] = max(0.01,
+                    weight_decay * self.repair_weights[i] + (1 - weight_decay) * avg)
 
-            # ── 自适应温度调节（根据段内接受率调整降温速率）────
-            seg_total_evals = seg_accepted + seg_rejected
-            if seg_total_evals > 0:
-                actual_accept_rate = seg_accepted / seg_total_evals
-                # 若接受率过高（搜索太随机），加速降温；过低（搜索太贪婪），减缓降温
-                if actual_accept_rate > target_accept_rate * 1.5:
-                    current_cooling_rate = min(0.9999, current_cooling_rate * 1.002)
-                elif actual_accept_rate < target_accept_rate * 0.5:
-                    current_cooling_rate = max(0.990, current_cooling_rate * 0.998)
-                else:
-                    # 缓慢向基准冷却速率靠拢
-                    current_cooling_rate = 0.9 * current_cooling_rate + 0.1 * cooling_rate
-            else:
-                actual_accept_rate = 0.0
+            # ── 动态段长调整 ────────────────────────────────────
+            progress = total_iter / max_iterations
+            segment_size = int(seg_size_min + (seg_size_max - seg_size_min) * progress)
+            segment_size = max(seg_size_min, min(seg_size_max, segment_size))
 
-            # ── 动态段长调整 ──────────────────────────────────────
-            # 前期（总进度 < 30%）：短段快速适应；后期：长段稳定收敛
-            progress = total_iter / max_iterations  # 搜索进度 [0,1]
-            # 基础段长随进度线性增长（前期短、后期长）
-            base_seg_size = int(seg_size_min + (seg_size_max - seg_size_min) * progress)
-            # 根据接受率微调：接受率低说明探索不足，缩短段长加快反应
-            if seg_total_evals > 0:
-                if actual_accept_rate < target_accept_rate * 0.4:
-                    # 接受率极低，缩短段长更频繁更新权重
-                    segment_size = max(seg_size_min, int(base_seg_size * 0.7))
-                elif actual_accept_rate > target_accept_rate * 2.0:
-                    # 接受率极高，延长段长减少权重更新噪声
-                    segment_size = min(seg_size_max, int(base_seg_size * 1.3))
-                else:
-                    segment_size = base_seg_size
-            else:
-                segment_size = base_seg_size
-
-            # ── 收敛检测（目标值收敛）────────────────────────────
-            best_obj_history.append(best_obj)
-            if len(best_obj_history) >= convergence_window:
-                # 取最近 convergence_window 段的首尾最优值对比
-                window_start_obj = best_obj_history[-convergence_window]
-                relative_improvement = (best_obj - window_start_obj) / (abs(window_start_obj) + 1e-9)
-                if relative_improvement < convergence_tol:
-                    converged = True
-                else:
-                    converged = False  # 仍有改善，不终止
-
-            # ── 段摘要输出 ─────────────────────────────────────
-            d_weight_str = "  ".join(
-                f"{destroy_names[i][:12]}:{self.destroy_weights[i]:.3f}"
-                for i in range(len(self.destroy_ops))
-            )
-            r_weight_str = "  ".join(
-                f"{repair_names[i][:12]}:{self.repair_weights[i]:.3f}"
-                for i in range(len(self.repair_ops))
-            )
+            # ── 段摘要 ──────────────────────────────────────────
+            best_entry = self.archive.best_by_obj1()
+            d_w = "  ".join(f"{destroy_names[i][:12]}:{self.destroy_weights[i]:.3f}"
+                            for i in range(len(self.destroy_ops)))
+            r_w = "  ".join(f"{repair_names[i][:12]}:{self.repair_weights[i]:.3f}"
+                            for i in range(len(self.repair_ops)))
             print(f"  [段{seg_no:>3} 完成] iter={total_iter:>4} | "
-                  f"当前目标={current_obj:.2f}  最优目标={best_obj:.2f}  "
-                  f"T={temperature:.4f}  冷却率={current_cooling_rate:.5f}  无改进={no_improve}")
-            print(f"下段段长={segment_size}")
-            print(f"           破坏权重: {d_weight_str}")
-            print(f"           修复权重: {r_weight_str}")
+                  f"档案={self.archive.size()}  "
+                  f"最优收益={-best_entry[1][0]:.2f}  最小标准差={best_entry[1][1]:.2f}  "
+                  f"T={temperature:.4f}  无档案更新={no_improve}")
+            print(f"           破坏权重: {d_w}")
+            print(f"           修复权重: {r_w}")
 
-            # ── 检查收敛终止条件（仅在无持续改善时触发）─────────
-            if converged and no_improve >= convergence_window:
-                print(f"  [收敛终止] 连续 {convergence_window} 段目标值相对改善 < {convergence_tol:.1e}，"
-                      f"且已连续 {no_improve} 次无改进，终止搜索。")
-                break
-
-            # ── 检查无改进终止条件 ─────────────────────────────
+            # ── 无改进重启 ──────────────────────────────────────
             if no_improve >= no_improve_threshold:
                 restart_count += 1
                 if restart_count > max_restarts:
-                    print(f"  [重启{restart_count-1}] 无改进上限触发，重启次数耗尽，退出。")
+                    print(f"  [重启{restart_count - 1}] 档案无更新次数耗尽，退出。")
                     break
 
-                # 重启温度：基础指数衰减 + 随机扰动（在 ±30% 范围内随机化，避免每次陷入相同局部最优）
-                base_restart_temp = init_temperature * (0.5 ** restart_count)
-                perturb_factor = 1.0 + self.rng.uniform(-0.3, 0.3)
-                restart_temp = base_restart_temp * perturb_factor
-                # 同时重置降温速率为接近基准值（加入小随机扰动）
-                cooling_perturb = 1.0 + self.rng.uniform(-0.001, 0.001)
-                current_cooling_rate = cooling_rate * cooling_perturb
+                base_t = init_temperature * (0.5 ** restart_count)
+                perturb = 1.0 + self.rng.uniform(-0.3, 0.3)
+                temperature = base_t * perturb
 
-                print(f"\n" + "-" * 65)
+                print(f"\n" + "-" * 70)
                 print(f"  [重启 {restart_count}/{max_restarts}] "
-                      f"连续 {no_improve} 次无改进，从最优解重启")
-                print(f"  当前最优目标函数是  {best_obj:.2f}  "
-                      f"重置温度 → {restart_temp:.4f}  "
-                      f"（基础={base_restart_temp:.4f}，扰动因子={perturb_factor:.3f}）")
-                print("-" * 65)
+                      f"连续 {no_improve} 次档案未更新，从档案随机解重启")
+                print(f"  重置温度 → {temperature:.4f}")
+                print("-" * 70)
 
-                # 从全局最优解重启
-                current_sol = copy.deepcopy(best_sol)
-                current_obj = best_obj
-                no_improve  = 0
-                converged   = False   # 重启后重置收敛标志
-                best_obj_history.clear()  # 清空收敛历史，重新计数
+                if self.archive.size() > 0:
+                    arch_sol, arch_objs = self.archive.random_solution(self.rng)
+                    current_sol  = copy.deepcopy(arch_sol)
+                    current_objs = arch_objs
+                    self._restore_windows_from_sol(current_sol)
+                    self._sync_satellites(current_sol)
+                no_improve = 0
 
-                # 重建窗口占用状态
-                self._restore_windows_from_sol(current_sol)
-                self._sync_satellites(current_sol)
+            # ── 最大迭代终止 ────────────────────────────────────
+            if total_iter >= max_iterations:
+                print(f"  达到最大迭代次数 {max_iterations}，退出。")
+                break
 
-                # 应用随机扰动温度
-                temperature = restart_temp
+        # ── 结束 ────────────────────────────────────────────────
+        print("\n" + "=" * 70)
+        print("  MOALNS 优化完成")
+        print("=" * 70)
+        print(f"  总迭代次数    : {total_iter}")
+        print(f"  重启次数      : {restart_count}")
+        print(f"  最终档案大小  : {self.archive.size()}")
+        best_entry = self.archive.best_by_obj1()
+        print(f"  档案中最大收益: {-best_entry[1][0]:.2f}")
+        print(f"  (对应负载标准差: {best_entry[1][1]:.2f})")
+        # 找最小标准差解
+        best_std_entry = min(self.archive.entries, key=lambda e: e[1][1])
+        print(f"  档案中最小标准差: {best_std_entry[1][1]:.2f}")
+        print(f"  (对应收益: {-best_std_entry[1][0]:.2f})")
+        print("=" * 70)
 
-            # ── 检查最大总迭代次数（支持动态延伸）─────────────
-            if total_iter >= max_iterations + extended_iters:
-                # 本段内有新全局最优更新，且延伸总量未耗尽，则自动延伸
-                if best_obj > seg_best_obj_at_start and extended_iters < max_iter_extension:
-                    extend_amount = min(iter_extend_step,
-                                       max_iter_extension - extended_iters)
-                    extended_iters += extend_amount
-                    print(f"  [迭代延伸] 本段最优目标改善: {seg_best_obj_at_start:.2f} → {best_obj:.2f}，"
-                          f"延伸 {extend_amount} 次 "
-                          f"（已延伸总量 {extended_iters}/{max_iter_extension}，"
-                          f"新上限 {max_iterations + extended_iters}）")
-                else:
-                    if extended_iters > 0:
-                        print(f"  达到最大迭代次数 {max_iterations}（+延伸 {extended_iters}），退出。")
-                    else:
-                        print(f"  达到最大迭代次数 {max_iterations}，退出。")
-                    break
-
-        print("\n" + "=" * 65)
-        print("  ALNS 优化完成")
-        print("=" * 65)
-        print(f"  总迭代次数   : {total_iter}")
-        print(f"  重启次数     : {restart_count}")
-        print(f"  最终温度     : {temperature:.6f}")
-        print(f"  最终冷却速率 : {current_cooling_rate:.6f}")
-        init_obj_val, init_raw_val, init_bon_val = compute_objective(initial_sol, self.all_ships, self.satellites)
-        print(f"  初始目标函数 : {init_obj_val:.2f}  (收益={init_raw_val:.2f}  奖励={init_bon_val:.2f})")
-        print(f"  最优目标函数 : {best_obj:.2f}  "
-              f"(提升 {best_obj - init_obj_val:.2f})")
-        d_weight_str = "  ".join(
-            f"{destroy_names[i][:14]}:{self.destroy_weights[i]:.3f}"
-            for i in range(len(self.destroy_ops))
-        )
-        r_weight_str = "  ".join(
-            f"{repair_names[i][:14]}:{self.repair_weights[i]:.3f}"
-            for i in range(len(self.repair_ops))
-        )
-        print(f"  最终破坏权重 : {d_weight_str}")
-        print(f"  最终修复权重 : {r_weight_str}")
-        print("=" * 65)
-        return best_sol, {"iter": history_iter, "obj": history_obj, "coverage": history_cov}
+        history = {
+            "iter": history_iter,
+            "obj1": history_obj1,          # 最优收益变化
+            "obj2": history_obj2,          # 最优收益解对应标准差变化
+            "archive_size": history_archive_size,
+            "pareto_front": [(e[1][0], e[1][1]) for e in self.archive.entries],
+        }
+        return self.archive, history
 
     # ── 辅助方法 ─────────────────────────────────────────────────
 
@@ -714,59 +798,117 @@ class ALNSOptimizer:
                     w.occupied_intervals = list(snapshot[wid])
 
     def _restore_windows_from_sol(self, sol: Solution) -> None:
-        """
-        重启时使用：根据 sol 中的已调度任务，重建所有窗口的 occupied_intervals。
-        先清空所有窗口，再根据 ScheduledTask.window 重新占用。
-        """
-        # 清空
+        """根据 sol 中的已调度任务，重建所有窗口的 occupied_intervals。"""
         for sat in self.satellites:
             for w in sat.windows:
                 w.occupied_intervals = []
-        # 重建
         for sat_id, tasks in sol.satellite_schedules.items():
             for st in tasks:
                 if st.window is not None:
                     st.window.occupied_intervals.append((st.start_time, st.end_time))
                     st.window.occupied_intervals.sort()
 
-    def _apply_destroy_repair(self, sol: Solution,
-                               remove_count: int, di: int, ri: int) -> None:
-        """重启时执行一次破坏+修复，直接修改 sol（不回滚）"""
-        to_remove = self.destroy_ops[di].destroy(
-            sol, remove_count, self.successor_map, self.rng)
-        bank = []
-        for tid in to_remove:
-            st = sol.remove_task(tid)
-            if st:
-                self.satellites[st.satellite_id].remove_scheduled_task(tid)
-                if st.window is not None:
-                    interval = (st.start_time, st.end_time)
-                    if interval in st.window.occupied_intervals:
-                        st.window.occupied_intervals.remove(interval)
-                bank.append(st.demand_task)
-        if bank:
-            self.repair_ops[ri].repair(
-                sol, bank, self.satellites, self.successor_map, self.rng)
-
     def _sync_satellites(self, sol: Solution):
-        """将卫星的 scheduled_tasks 与 sol 同步（用于回滚后恢复卫星状态）"""
+        """将卫星的 scheduled_tasks 与 sol 同步。"""
         for sat in self.satellites:
-            # 深拷贝列表，避免与 sol 共享同一列表对象导致互相污染
             sat.scheduled_tasks = list(sol.satellite_schedules.get(sat.sat_id, []))
             sat.invalidate_cache()
 
+
+# ──────────────────────────────────────────────────────────────
+#  Pareto 前沿可视化
+# ──────────────────────────────────────────────────────────────
+
+def plot_pareto_front(archive: ParetoArchive, output_dir: str = None):
+    """
+    绘制 Pareto 前沿散点图：
+      x 轴 = 收益（目标1，取负使其变为最大化表示）
+      y 轴 = 负载标准差（目标2，越小越均衡）
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import os
+
+    if not archive.entries:
+        print("档案为空，无法绘制 Pareto 前沿。")
+        return
+
+    xs = [-obj1 for obj1, obj2 in archive.pareto_objs()]   # 收益（正值）
+    ys = [obj2  for obj1, obj2 in archive.pareto_objs()]   # 标准差
+
+    fig, ax = plt.subplots(figsize=(8, 6))
+    ax.scatter(xs, ys, c="steelblue", edgecolors="navy", s=60, alpha=0.8, zorder=3)
+
+    # 标注最优点
+    best_x = max(xs)
+    best_y = min(ys)
+    ax.axvline(best_x, color="red",   linestyle="--", linewidth=0.8, label=f"最大收益 = {best_x:.1f}")
+    ax.axhline(best_y, color="green", linestyle="--", linewidth=0.8, label=f"最小标准差 = {best_y:.1f}")
+
+    ax.set_xlabel("收益（含奖励）", fontsize=12)
+    ax.set_ylabel("卫星负载标准差（秒）", fontsize=12)
+    ax.set_title("MOALNS — 近似 Pareto 前沿", fontsize=14)
+    ax.legend(fontsize=10)
+    ax.grid(True, linestyle="--", alpha=0.4)
+    plt.tight_layout()
+
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
+        path = os.path.join(output_dir, "pareto_front.png")
+        fig.savefig(path, dpi=150)
+        print(f"Pareto 前沿图已保存至: {path}")
+    else:
+        plt.show()
+    plt.close(fig)
+
+
+def plot_moalns_history(history: dict, output_dir: str = None):
+    """
+    绘制 MOALNS 迭代历史：
+      上图：档案中最优收益随迭代变化
+      下图：档案大小随迭代变化
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import os
+
+    iters    = history.get("iter", [])
+    obj1_hist = history.get("obj1", [])
+    arch_size = history.get("archive_size", [])
+
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 8), sharex=True)
+
+    ax1.plot(iters, obj1_hist, color="steelblue", linewidth=1.2)
+    ax1.set_ylabel("档案最大收益", fontsize=11)
+    ax1.set_title("MOALNS 迭代收敛曲线", fontsize=13)
+    ax1.grid(True, linestyle="--", alpha=0.4)
+
+    ax2.plot(iters, arch_size, color="darkorange", linewidth=1.2)
+    ax2.set_xlabel("迭代次数", fontsize=11)
+    ax2.set_ylabel("档案大小", fontsize=11)
+    ax2.grid(True, linestyle="--", alpha=0.4)
+
+    plt.tight_layout()
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
+        path = os.path.join(output_dir, "moalns_history.png")
+        fig.savefig(path, dpi=150)
+        print(f"迭代历史图已保存至: {path}")
+    else:
+        plt.show()
+    plt.close(fig)
+
+
 # ---------- 使用示例 ----------
 def run_alns_example():
-    # 假设已经生成 initial_solution 和 satellites
-    # 这里只是示例框架
+    csv_path = r"D:\desktop\data\全球\100艘船的航迹\ShipTraj.csv"
 
-    csv_path = r"D:\desktop\data\全球\100艘船的航迹\ShipTraj.csv"  # 船舶轨迹文件
-    # 卫星数据存放目录（generate_satellites 内部会拼接具体文件名）
-
-    # 参数设置
-    num_ships = 100
-    plan_duration = 86400  # 24小时（秒）
+    num_ships      = 100
+    plan_duration  = 86400   # 24 小时（秒）
     num_satellites = 12
+    output_dir     = r"D:\desktop\毕设\pythonProject\Sea\results"
 
     print("正在生成初始解，请稍候...")
     init_sol, satellites = initial_solution(
@@ -775,110 +917,116 @@ def run_alns_example():
         plan_duration=plan_duration,
         num_satellites=num_satellites
     )
-    print(f"初始解收益: {init_sol.total_profit:.2f}，调度任务数: {sum(len(v) for v in init_sol.satellite_schedules.values())}")
+    print(f"初始解收益: {init_sol.total_profit:.2f}，"
+          f"调度任务数: {sum(len(v) for v in init_sol.satellite_schedules.values())}")
 
-    # 计算初始解目标函数值
+    # 生成 ships 用于目标计算
     ships_for_obj = generate_ships_and_tasks(
         csv_path=csv_path,
         num_ships=num_ships,
         plan_duration=plan_duration,
         seed=42
     )
-    init_obj, init_raw, init_bonus = compute_objective(init_sol, ships_for_obj, satellites)
-    print(f"初始解 目标函数 = {init_obj:.2f}  (收益={init_raw:.2f}  奖励={init_bonus:.2f})")
-    # print_solution_summary(solution, satellites)
-    # 可选：按船舶类型统计调度情况
+
+    # 初始解双目标值
+    init_obj1, init_obj2 = compute_objectives_mo(init_sol, ships_for_obj, satellites)
+    print(f"初始解 收益目标 = {-init_obj1:.2f}，负载标准差 = {init_obj2:.2f} 秒")
+
+    # 按任务类型统计
     type_counts = {t: 0 for t in TaskType}
     scheduled_ids = set()
     for tasks in init_sol.satellite_schedules.values():
         for st in tasks:
             type_counts[st.demand_task.task_type] += 1
             scheduled_ids.add(st.task_id)
-
     print("\n按任务类型统计调度数量：")
     for tt, cnt in type_counts.items():
         print(f"  {tt.value}: {cnt}")
 
-    # 统计总任务数（来自生成的所有船舶任务）
+    # 统计总任务需求数
     ships = generate_ships_and_tasks(
-        csv_path=csv_path,
-        num_ships=num_ships,
-        plan_duration=plan_duration,
-        seed=42
+        csv_path=csv_path, num_ships=num_ships,
+        plan_duration=plan_duration, seed=42
     )
     total_all_tasks = sum(len(ship.tasks) for ship in ships)
     print(f"\n总任务需求数: {total_all_tasks}")
     print(f"调度覆盖率: {len(scheduled_ids) / total_all_tasks * 100:.2f}%")
 
-    # 构建后继映射（任务依赖关系）
-    all_tasks = [task for ship in ships for task in ship.tasks]  # ships 需要从生成函数返回
-    all = [t.task_id for t in all_tasks]
+    # 构建后继映射
+    all_tasks = [task for ship in ships for task in ship.tasks]
     successor_map = {task.task_id: [] for task in all_tasks}
     for task in all_tasks:
         for dep in task.dependency_list:
             successor_map[dep.task_id].append(task.task_id)
-    # 创建优化器
-    optimizer = ALNSOptimizer(
+
+    # 创建 MOALNS 优化器
+    optimizer = MOALNSOptimizer(
         satellites=satellites,
         successor_map=successor_map,
         all_ships=ships_for_obj,
         plan_duration=plan_duration,
+        archive_max_size=100,
         random_seed=42
     )
-    # 运行优化
-    best_solution, alns_history = optimizer.run(
+
+    # 运行 MOALNS
+    archive, moalns_history = optimizer.run(
         initial_sol=init_sol,
-        max_iterations=3000, #改了一下（3000）
-        initial_segment_size=50,    # 动态段长起点，会随进度自动扩大
+        max_iterations=5000,
+        initial_segment_size=50,
         min_remove=3,
         max_remove=15,
         init_temperature=50.0,
         cooling_rate=0.998,
         weight_decay=0.8,
         score_s1=10.0,
-        score_s2=5.0,
+        score_s2=6.0,
         score_s3=2.0,
         no_improve_threshold=500,
         max_restarts=5,
-        convergence_window=500,     # 连续 500 段无相对改善才触发收敛检测
-        convergence_tol=1e-4,       # 相对改善阈值
-        target_accept_rate=0.20,    # 目标接受率 20%
-        max_iter_extension=8000,    # 持续改进时最多额外延伸 5000 次迭代
-        iter_extend_step=500        # 每次触发延伸增加 500 次
+        archive_refresh_interval=50,
     )
-    print(f"优化完成，最优收益: {best_solution.total_profit:.2f}")
-    best_obj, best_raw, best_bonus = compute_objective(best_solution, ships_for_obj, satellites)
-    print(f"最优解 目标函数 = {best_obj:.2f}  (收益={best_raw:.2f}  奖励={best_bonus:.2f})")
-    
-    # ========== 可视化结果 ==========
-    from visualization import visualize_solution, plot_iteration_profit, plot_iteration_coverage
-    print("\n开始生成可视化图表...")
+
+    # ── 选取收益最大的解作为"最优解"进行可视化 ──
+    best_entry = archive.best_by_obj1()
+    best_solution, best_objs = best_entry
+    print(f"\n最优收益解: 收益={-best_objs[0]:.2f}，负载标准差={best_objs[1]:.2f} 秒")
+
+    # ── Pareto 前沿散点图 ──
+    plot_pareto_front(archive, output_dir=output_dir)
+    plot_moalns_history(moalns_history, output_dir=output_dir)
+
+    # ── 原有甘特图与统计报告（使用收益最大解）──
+    from visualization import visualize_solution
+    from output_stats import report_all
+    import os
+    os.makedirs(output_dir, exist_ok=True)
+
+    print("\n开始生成甘特图...")
     visualize_solution(
         solution=best_solution,
         satellites=satellites,
         plan_duration=plan_duration,
-        output_dir=r"D:\desktop\毕设\pythonProject\Sea\results"
-    )
-    plot_iteration_profit(
-        history=alns_history,
-        output_dir=r"D:\desktop\毕设\pythonProject\Sea\results"
-    )
-    plot_iteration_coverage(
-        history=alns_history,
-        output_dir=r"D:\desktop\毕设\pythonProject\Sea\results"
+        output_dir=output_dir
     )
 
-    # ========== 统计报告（文字输出 + 统计图表）==========
-    from output_stats import report_all
     print("\n开始生成统计报告...")
     report_all(
         solution=best_solution,
         satellites=satellites,
         plan_duration=plan_duration,
-        output_dir=r"D:\desktop\毕设\pythonProject\Sea\results"
+        output_dir=output_dir
     )
 
-    return best_solution
+    # ── 打印 Pareto 前沿所有解 ──
+    print(f"\n近似 Pareto 前沿（共 {archive.size()} 个非支配解）：")
+    print(f"{'序号':<5}{'收益':>12}{'负载标准差(s)':>16}")
+    print("-" * 35)
+    sorted_entries = sorted(archive.entries, key=lambda e: e[1][0])  # 按收益升序
+    for idx, (_, objs) in enumerate(sorted_entries):
+        print(f"{idx+1:<5}{-objs[0]:>12.2f}{objs[1]:>16.2f}")
+
+    return archive, best_solution
 
 if __name__ == "__main__":
     run_alns_example()
