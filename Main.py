@@ -52,9 +52,9 @@ from 卫星和窗口 import generate_satellites   # 假设卫星生成函数已�
 
 def initial_solution(
     csv_path = r"D:\desktop\data\全球\100艘船的航迹\ShipTraj.csv",
-        num_ships: int = 100,
-        plan_duration: float = 86400,  # 规划周期（秒），默认24小时
-        num_satellites: int = 12
+    num_ships: int = 100,
+    plan_duration: float = 36000,  # 规划周期（秒），默认10小时
+    num_satellites: int = 12
 ) -> Tuple[Solution, List[Satellite]]:
     """
     贪心构造初始可行解：
@@ -169,40 +169,45 @@ def initial_solution(
     return solution, satellites
 
 
-def compute_objective(solution: Solution, ships: list) -> Tuple[float, float, float]:
+def compute_objective(solution: Solution, ships: list, satellites: list = None) -> Tuple[float, float, float]:
     """
-    计算目标函数值 = 原始收益 - 惩罚。
+    计算目标函数值 = 原始收益 + 组合奖励 + 卫星全覆盖奖励。
 
-    惩罚规则：
-      - 搜索/识别阶段：每艘船若未被 SEEK 或未被 IDENTIFY，各惩罚 2
-      - 跟踪阶段：每个未被调度的 TRACK 任务，惩罚 3
+    奖励规则：
+      - 每艘船的 SEEK、IDENTIFY 均已调度且至少有一个 TRACK 已调度：+20
+      - 某颗卫星负责的所有任务均已调度（需传入 satellites）：+100
 
-    返回 (objective, raw_profit, penalty)
+    返回 (objective, raw_profit, bonus)
     """
     scheduled_ids = set(solution.task_id_to_scheduled.keys())
     raw_profit = solution.total_profit
 
-    penalty = 0.0
+    bonus = 0.0
+    # ---- 船级奖励：Seek + Identify + ≥1 Track 全部完成 ----
     for ship in ships:
-        seek_done = False
-        identify_done = False
+        has_seek = False
+        has_identify = False
+        has_track = False
         for task in ship.tasks:
-            if task.task_type == TaskType.SEEK:
-                if task.task_id in scheduled_ids:
-                    seek_done = True
-            elif task.task_type == TaskType.IDENTIFY:
-                if task.task_id in scheduled_ids:
-                    identify_done = True
-            elif task.task_type == TaskType.TRACK:
-                if task.task_id not in scheduled_ids:
-                    penalty += 3.0  # 每个未调度的 TRACK 任务惩罚 3
-        if not seek_done:
-            penalty += 2.0  # 未搜索惩罚
-        if not identify_done:
-            penalty += 2.0  # 未识别惩罚
+            if task.task_id in scheduled_ids:
+                if task.task_type == TaskType.SEEK:
+                    has_seek = True
+                elif task.task_type == TaskType.IDENTIFY:
+                    has_identify = True
+                elif task.task_type == TaskType.TRACK:
+                    has_track = True
+        if has_seek and has_identify and has_track:
+            bonus += 20.0
 
-    objective = raw_profit - penalty
-    return objective, raw_profit, penalty
+    # ---- 卫星全覆盖奖励：某卫星所有已分配任务均完成 ----
+    if satellites is not None:
+        for sat in satellites:
+            sat_task_ids = [st.task_id for st in sat.scheduled_tasks]
+            if sat_task_ids and all(tid in scheduled_ids for tid in sat_task_ids):
+                bonus += 100.0
+
+    objective = raw_profit + bonus
+    return objective, raw_profit, bonus
 
 def print_solution_summary(solution: Solution, satellites: list, plan_duration: float = 86400):
     """
@@ -255,7 +260,7 @@ class ALNSOptimizer:
                  satellites: List[Satellite],
                  successor_map: Dict[int, List[int]],
                  all_ships: list,
-                 plan_duration: float = 86400,
+                 plan_duration: float =86100,
                  random_seed: int = 42):
         self.satellites = satellites
         self.successor_map = successor_map
@@ -325,7 +330,7 @@ class ALNSOptimizer:
             score_s2: float = 5.0,    # 接受改进解（未更新全局最优）
             score_s3: float = 2.0,    # Metropolis准则接受劣解
             no_improve_threshold: int = 1000,
-            max_restarts: int = 3,
+            max_restarts: int = 5,
             convergence_window: int = 500,   # 收敛检测：连续多少次无全局最优更新才触发检测
             convergence_tol: float = 1e-4,   # 收敛检测：目标值相对改善低于此阈值认为已收敛
             target_accept_rate: float = 0.20, # 自适应温度目标接受率
@@ -350,8 +355,8 @@ class ALNSOptimizer:
         self._sync_satellites(current_sol)
         self._restore_windows_from_sol(current_sol)
 
-        # 用目标函数（收益 - 惩罚）作为优化目标
-        init_obj, _, _  = compute_objective(current_sol, self.all_ships)
+        # 用目标函数（收益 + 奖励）作为优化目标
+        init_obj, _, _  = compute_objective(current_sol, self.all_ships, self.satellites)
         current_obj     = init_obj
         best_obj        = init_obj
 
@@ -381,6 +386,17 @@ class ALNSOptimizer:
 
         destroy_names = [type(op).__name__ for op in self.destroy_ops]
         repair_names  = [type(op).__name__ for op in self.repair_ops]
+
+        # 迭代历史记录（用于绘图）
+        history_iter: List[int]   = []   # 迭代编号
+        history_obj:  List[float] = []   # 每次迭代的当前 best_obj
+        history_cov:  List[float] = []   # 每次迭代的任务覆盖率
+        # 计算总任务数（不含重复）
+        _all_task_ids = set()
+        for ship in self.all_ships:
+            for task in ship.tasks:
+                _all_task_ids.add(task.task_id)
+        _total_tasks = max(len(_all_task_ids), 1)  # 防止除以0
 
         print("\n" + "=" * 65)
         print("  ALNS 自适应大邻域搜索 启动（增强版）")
@@ -450,7 +466,7 @@ class ALNSOptimizer:
                 self.repair_ops[ri].repair(
                     current_sol, bank, self.satellites, self.successor_map, self.rng)
 
-                new_obj, new_raw, new_penalty = compute_objective(current_sol, self.all_ships)
+                new_obj, new_raw, new_bonus = compute_objective(current_sol, self.all_ships, self.satellites)
 
                 # ─ 6. Metropolis 接受准则 ─────────────────────
                 delta = new_obj - current_obj
@@ -467,7 +483,7 @@ class ALNSOptimizer:
                     reward      = score_s1
                     seg_accepted += 1
                     print(f"    [iter={total_iter:>4} | 段{seg_no}] "
-                          f"★ 新全局最优: {best_obj:.2f}  (收益={new_raw:.2f}  惩罚={new_penalty:.2f})  "
+                          f"★ 新全局最优: {best_obj:.2f}  (收益={new_raw:.2f}  奖励={new_bonus:.2f})  "
                           f"(D={destroy_names[di]:<22} R={repair_names[ri]})")
 
                 elif delta > 0:
@@ -507,6 +523,12 @@ class ALNSOptimizer:
 
                 # ─ 8. 降温 ───────────────────────────────────
                 temperature *= current_cooling_rate
+
+                # ─ 9. 记录迭代历史 ────────────────────────────────
+                history_iter.append(total_iter)
+                history_obj.append(best_obj)
+                _best_sched_ids = set(best_sol.task_id_to_scheduled.keys())
+                history_cov.append(len(_best_sched_ids) / _total_tasks * 100.0)
 
             # ── 段末：更新算子权重 ─────────────────────────────
             for i in range(len(self.destroy_ops)):
@@ -656,8 +678,8 @@ class ALNSOptimizer:
         print(f"  重启次数     : {restart_count}")
         print(f"  最终温度     : {temperature:.6f}")
         print(f"  最终冷却速率 : {current_cooling_rate:.6f}")
-        init_obj_val, init_raw_val, init_pen_val = compute_objective(initial_sol, self.all_ships)
-        print(f"  初始目标函数 : {init_obj_val:.2f}  (收益={init_raw_val:.2f}  惩罚={init_pen_val:.2f})")
+        init_obj_val, init_raw_val, init_bon_val = compute_objective(initial_sol, self.all_ships, self.satellites)
+        print(f"  初始目标函数 : {init_obj_val:.2f}  (收益={init_raw_val:.2f}  奖励={init_bon_val:.2f})")
         print(f"  最优目标函数 : {best_obj:.2f}  "
               f"(提升 {best_obj - init_obj_val:.2f})")
         d_weight_str = "  ".join(
@@ -671,7 +693,7 @@ class ALNSOptimizer:
         print(f"  最终破坏权重 : {d_weight_str}")
         print(f"  最终修复权重 : {r_weight_str}")
         print("=" * 65)
-        return best_sol
+        return best_sol, {"iter": history_iter, "obj": history_obj, "coverage": history_cov}
 
     # ── 辅助方法 ─────────────────────────────────────────────────
 
@@ -762,8 +784,8 @@ def run_alns_example():
         plan_duration=plan_duration,
         seed=42
     )
-    init_obj, init_raw, init_penalty = compute_objective(init_sol, ships_for_obj)
-    print(f"初始解 目标函数 = {init_obj:.2f}  (收益={init_raw:.2f}  惩罚={init_penalty:.2f})")
+    init_obj, init_raw, init_bonus = compute_objective(init_sol, ships_for_obj, satellites)
+    print(f"初始解 目标函数 = {init_obj:.2f}  (收益={init_raw:.2f}  奖励={init_bonus:.2f})")
     # print_solution_summary(solution, satellites)
     # 可选：按船舶类型统计调度情况
     type_counts = {t: 0 for t in TaskType}
@@ -804,7 +826,7 @@ def run_alns_example():
         random_seed=42
     )
     # 运行优化
-    best_solution = optimizer.run(
+    best_solution, alns_history = optimizer.run(
         initial_sol=init_sol,
         max_iterations=3000, #改了一下（3000）
         initial_segment_size=50,    # 动态段长起点，会随进度自动扩大
@@ -817,7 +839,7 @@ def run_alns_example():
         score_s2=5.0,
         score_s3=2.0,
         no_improve_threshold=500,
-        max_restarts=3,
+        max_restarts=5,
         convergence_window=500,     # 连续 500 段无相对改善才触发收敛检测
         convergence_tol=1e-4,       # 相对改善阈值
         target_accept_rate=0.20,    # 目标接受率 20%
@@ -825,16 +847,24 @@ def run_alns_example():
         iter_extend_step=500        # 每次触发延伸增加 500 次
     )
     print(f"优化完成，最优收益: {best_solution.total_profit:.2f}")
-    best_obj, best_raw, best_penalty = compute_objective(best_solution, ships_for_obj)
-    print(f"最优解 目标函数 = {best_obj:.2f}  (收益={best_raw:.2f}  惩罚={best_penalty:.2f})")
+    best_obj, best_raw, best_bonus = compute_objective(best_solution, ships_for_obj, satellites)
+    print(f"最优解 目标函数 = {best_obj:.2f}  (收益={best_raw:.2f}  奖励={best_bonus:.2f})")
     
     # ========== 可视化结果 ==========
-    from visualization import visualize_solution
+    from visualization import visualize_solution, plot_iteration_profit, plot_iteration_coverage
     print("\n开始生成可视化图表...")
     visualize_solution(
         solution=best_solution,
         satellites=satellites,
         plan_duration=plan_duration,
+        output_dir=r"D:\desktop\毕设\pythonProject\Sea\results"
+    )
+    plot_iteration_profit(
+        history=alns_history,
+        output_dir=r"D:\desktop\毕设\pythonProject\Sea\results"
+    )
+    plot_iteration_coverage(
+        history=alns_history,
         output_dir=r"D:\desktop\毕设\pythonProject\Sea\results"
     )
 

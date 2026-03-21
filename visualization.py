@@ -495,3 +495,119 @@ def plot_task_type_pie(solution: Solution, satellites: List[Satellite],
     else:
         plt.show()
     plt.close()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ALNS 迭代曲线：目标函数收益
+# ─────────────────────────────────────────────────────────────────────────────
+def plot_iteration_profit(history: dict, output_dir: str = None, save_path: str = None):
+    """
+    绘制 ALNS 迭代过程中目标函数（best_obj）随迭代次数的变化曲线。
+
+    参数:
+        history   : run() 返回的 dict，含 'iter'、'obj'、'coverage' 键
+        output_dir: 若指定则自动构建保存路径（文件名 alns_iteration_profit.png）
+        save_path : 直接指定完整保存路径，优先级高于 output_dir
+    """
+    import os
+    iters = history["iter"]
+    objs  = history["obj"]
+
+    fig, ax = plt.subplots(figsize=(10, 5))
+
+    # 绘制目标值曲线（半透明细线 + 滑动平均粗线）
+    ax.plot(iters, objs, color='#5B9BD5', linewidth=0.8, alpha=0.5, label='每轮最优目标值')
+
+    # 滑动平均（窗口 50），平滑显示趋势
+    window = min(50, len(objs))
+    if window > 1:
+        smoothed = np.convolve(objs, np.ones(window) / window, mode='valid')
+        smooth_x = iters[window - 1:]
+        ax.plot(smooth_x, smoothed, color='#ED7D31', linewidth=2.0,
+                label=f'滑动平均（窗口={window}）')
+
+    # 标记全局最优点
+    best_val = max(objs)
+    best_idx = objs.index(best_val)
+    ax.scatter([iters[best_idx]], [best_val], color='#FF0000', zorder=5,
+               s=60, label=f'全局最优 = {best_val:.2f}')
+    ax.annotate(f'{best_val:.2f}',
+                xy=(iters[best_idx], best_val),
+                xytext=(10, -18), textcoords='offset points',
+                fontsize=9, color='#FF0000',
+                arrowprops=dict(arrowstyle='->', color='#FF0000', lw=1.2))
+
+    ax.set_xlabel('迭代次数', fontsize=12)
+    ax.set_ylabel('目标函数值（收益 - 惩罚）', fontsize=12)
+    ax.set_title('ALNS 迭代收敛曲线 —— 目标函数收益', fontsize=14, fontweight='bold')
+    ax.legend(fontsize=10)
+    ax.grid(True, linestyle='--', alpha=0.5)
+    plt.tight_layout()
+
+    if save_path is None and output_dir is not None:
+        os.makedirs(output_dir, exist_ok=True)
+        save_path = os.path.join(output_dir, "alns_iteration_profit.png")
+    if save_path:
+        plt.savefig(save_path, dpi=300, bbox_inches='tight')
+        print(f"  → 已保存迭代收益图: {save_path}")
+    else:
+        plt.show()
+    plt.close()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ALNS 迭代曲线：任务覆盖率
+# ─────────────────────────────────────────────────────────────────────────────
+def plot_iteration_coverage(history: dict, output_dir: str = None, save_path: str = None):
+    """
+    绘制 ALNS 迭代过程中任务调度覆盖率（%）随迭代次数的变化曲线。
+
+    参数:
+        history   : run() 返回的 dict，含 'iter'、'obj'、'coverage' 键
+        output_dir: 若指定则自动构建保存路径（文件名 alns_iteration_coverage.png）
+        save_path : 直接指定完整保存路径，优先级高于 output_dir
+    """
+    import os
+    iters    = history["iter"]
+    coverage = history["coverage"]
+
+    fig, ax = plt.subplots(figsize=(10, 5))
+
+    ax.plot(iters, coverage, color='#70AD47', linewidth=0.8, alpha=0.5, label='每轮覆盖率')
+
+    # 滑动平均
+    window = min(50, len(coverage))
+    if window > 1:
+        smoothed = np.convolve(coverage, np.ones(window) / window, mode='valid')
+        smooth_x = iters[window - 1:]
+        ax.plot(smooth_x, smoothed, color='#264E36', linewidth=2.0,
+                label=f'滑动平均（窗口={window}）')
+
+    # 标记最高覆盖率点
+    best_cov = max(coverage)
+    best_idx = coverage.index(best_cov)
+    ax.scatter([iters[best_idx]], [best_cov], color='#FF0000', zorder=5,
+               s=60, label=f'最高覆盖率 = {best_cov:.2f}%')
+    ax.annotate(f'{best_cov:.2f}%',
+                xy=(iters[best_idx], best_cov),
+                xytext=(10, -18), textcoords='offset points',
+                fontsize=9, color='#FF0000',
+                arrowprops=dict(arrowstyle='->', color='#FF0000', lw=1.2))
+
+    ax.set_xlabel('迭代次数', fontsize=12)
+    ax.set_ylabel('任务覆盖率（%）', fontsize=12)
+    ax.set_title('ALNS 迭代收敛曲线 —— 任务覆盖率', fontsize=14, fontweight='bold')
+    ax.set_ylim(0, max(105, best_cov + 5))
+    ax.legend(fontsize=10)
+    ax.grid(True, linestyle='--', alpha=0.5)
+    plt.tight_layout()
+
+    if save_path is None and output_dir is not None:
+        os.makedirs(output_dir, exist_ok=True)
+        save_path = os.path.join(output_dir, "alns_iteration_coverage.png")
+    if save_path:
+        plt.savefig(save_path, dpi=300, bbox_inches='tight')
+        print(f"  → 已保存迭代覆盖率图: {save_path}")
+    else:
+        plt.show()
+    plt.close()

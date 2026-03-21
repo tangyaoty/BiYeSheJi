@@ -93,13 +93,14 @@ def generate_satellites(num_sats: int = 12) -> List[Satellite]:
     base_dir = r"D:\desktop\data\输出"
     satellites = []
 
-    for sat_index in range(1, num_sats + 1):  # 1 ~ num_sats 包含
-        sat_id = sat_index
-        win_file = os.path.join(base_dir, f"access_windows_SAT-{sat_index}.csv")
+    for sat_index in range(1, num_sats + 1):  # 文件名以1开始，但sat_id使用0-based
+        file_index = sat_index
+        sat_id = sat_index - 1  # 0-based sat_id
+        win_file = os.path.join(base_dir, f"access_windows_SAT-{file_index}.csv")
 
-        print(f"正在读取卫星 {sat_id} 的文件: {win_file}")
+        print(f"正在读取卫星文件（编号文件） {win_file}，对应 sat_id={sat_id}")
         windows = load_windows_from_csv(win_file, satellite_id=sat_id)
-        print(f"卫星 {sat_id}: 合并后共 {len(windows)} 个窗口")
+        print(f"卫星 sat_id={sat_id}: 合并后共 {len(windows)} 个窗口")
 
         sat = Satellite(
             sat_id=sat_id,

@@ -137,8 +137,8 @@ class Satellite:
         self.windows = windows          # 统一的可见时间窗口列表（不区分任务类型）
 
         self.sar_power_watts = 300  # 瓦
-        self.orbit_period_minutes = 43200  # 12小时
-        self.max_imaging_time_per_orbit = 30000  # 4个小时 一圈可以用s
+        self.orbit_period_minutes = 18000  # 5小时（秒）
+        self.max_imaging_time_per_orbit = 10800  # 3小时（秒）
         self.used_power = 0.0 #一开始还没用
 
         # === 新增：调度状态 ===
@@ -362,34 +362,47 @@ class Solution:
                 total += st.profit
         return total
 
-    def calculate_objective(self, all_ships: list) -> float:
+    def calculate_objective(self, all_ships: list, satellites: list = None) -> float:
         """
-        计算完整目标函数值：总收益 - 总惩罚
+        计算完整目标函数值：任务收益 + 组合奖励 + 卫星全覆盖奖励
 
-        惩罚规则：
-          - 每艘船只的 SEEK 任务未被调度：惩罚 2
-          - 每艘船只的 IDENTIFY 任务未被调度：惩罚 2
-          - 每个 TRACK 任务未被调度：惩罚 3
+        奖励规则：
+          - 每艘船的 SEEK、IDENTIFY 任务均已调度，且至少一个 TRACK 任务已调度：+20
+          - 某颗卫星负责的所有任务均已调度：+100（需传入 satellites 参数）
 
         参数：
-          all_ships: 所有船舶对象列表（含各船的所有 Task）
+          all_ships:  所有船舶对象列表（含各船的所有 Task）
+          satellites: 所有卫星对象列表（可选，用于计算卫星全覆盖奖励）
         """
         scheduled_ids = set(self.task_id_to_scheduled.keys())
 
         total_revenue = self.calculate_total_profit()
-        total_penalty = 0.0
+        bonus = 0.0
 
+        # ---- 船级奖励：Seek + Identify + ≥1 Track 全部完成 ----
         for ship in all_ships:
+            has_seek = False
+            has_identify = False
+            has_track = False
             for task in ship.tasks:
-                if task.task_id not in scheduled_ids:
-                    if task.task_type.value == 'Seek':
-                        total_penalty += 2
-                    elif task.task_type.value == 'Identify':
-                        total_penalty += 2
-                    elif task.task_type.value == 'Track':
-                        total_penalty += 3
+                if task.task_id in scheduled_ids:
+                    if task.task_type == TaskType.SEEK:
+                        has_seek = True
+                    elif task.task_type == TaskType.IDENTIFY:
+                        has_identify = True
+                    elif task.task_type == TaskType.TRACK:
+                        has_track = True
+            if has_seek and has_identify and has_track:
+                bonus += 20
 
-        return total_revenue - total_penalty
+        # ---- 卫星全覆盖奖励：某卫星所有已分配任务均完成 ----
+        if satellites is not None:
+            for sat in satellites:
+                sat_task_ids = [st.task_id for st in sat.scheduled_tasks]
+                if sat_task_ids and all(tid in scheduled_ids for tid in sat_task_ids):
+                    bonus += 100
+
+        return total_revenue + bonus
 
 
 class ConstraintChecker:
