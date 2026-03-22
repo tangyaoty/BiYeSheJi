@@ -139,14 +139,17 @@ def get_eligible_tasks_for_horizon(
                     if dep_st:
                         earliest = max(earliest, dep_st.end_time)
                     else:
+                        # 已在 committed_task_ids 但找不到 ScheduledTask —— 数据异常
                         deps_possible = False
                         break
-                # 未锁定前驱 → 第1轮暂时允许
+                # 未锁定前驱 → 第1轮暂时允许（第2轮再收紧）
 
             if not deps_possible:
                 continue
 
             # 任务必须能在 horizon_end 之前完成
+            # 注意：此处 earliest 仅包含已锁定前驱的贡献；
+            # 未锁定前驱的贡献在第2轮后、build_horizon_initial_solution 里计算
             if earliest + task.duration > horizon_end:
                 continue
 
@@ -213,14 +216,17 @@ def build_horizon_initial_solution(
     _mark_committed_occupations(horizon_satellites, committed_solution,
                                  horizon_start, horizon_end)
 
-    # 三阶段贪心调度
+    # 三阶段贪心调度（先按类型分组，再在每组内做拓扑排序）
+    # 每个阶段按 (ship_id, freq) 排序就已保证同船依赖链按正确顺序处理；
+    # 但跨阶段的 IDENTIFY 依赖 SEEK、TRACK 依赖 IDENTIFY，
+    # 所以先处理 SEEK 再 IDENTIFY 再 TRACK 是正确的拓扑顺序。
     for phase_type in (TaskType.SEEK, TaskType.IDENTIFY, TaskType.TRACK):
         phase_tasks = [t for t in eligible_tasks if t.task_type == phase_type]
-        # 按船舶ID排序，保证同船任务连续处理
+        # 按 (ship_id, freq) 排序：同一船的任务按频次（即链序）正序排列
         phase_tasks.sort(key=lambda t: (t.ship_id, t.freq))
 
         for task in phase_tasks:
-            # 依赖检查
+            # 依赖检查：所有前序依赖必须已在 solution 中（已安排或已锁定注入）
             deps_ok = all(
                 dep.task_id in solution.task_id_to_scheduled
                 for dep in task.dependency_list
@@ -236,6 +242,7 @@ def build_horizon_initial_solution(
             for dep in task.dependency_list:
                 dep_st = solution.task_id_to_scheduled.get(dep.task_id)
                 if dep_st:
+                    # 必须在前序结束之后才能开始（C3 硬约束）
                     earliest = max(earliest, dep_st.end_time)
 
             if task.task_type == TaskType.TRACK and task.prev_track_task:
@@ -243,6 +250,7 @@ def build_horizon_initial_solution(
                     task.prev_track_task.task_id)
                 if prev_st:
                     L = prev_st.start_time + task.min_interval
+                    # 必须在前序 TRACK 结束之后开始（C1 硬约束）
                     earliest = max(earliest, prev_st.end_time)
 
             # earliest 不能低于规划窗口起点（防止任务被安排到窗口数据之前的虚空时间）
@@ -350,42 +358,71 @@ def commit_tasks_in_execution_window(
 ):
     """
     锁定执行窗口 [execution_start, execution_end) 内开始的任务。
-    
+
+    核心约束：只锁定那些**所有前序依赖任务均已锁定**的任务。
+    这是防止 C3/C1 违反的关键：若前序任务尚未锁定，说明它可能在
+    后续时域被安排到更晚的时间，届时就会出现"前序结束时间 > 后继开始时间"。
+
     - 将这些任务加入 committed_solution（全局已锁定解）
     - 将任务ID加入 committed_task_ids
     - 在全局卫星上标记窗口占用
-    
+
     返回本次新锁定的任务数。
     """
-    newly_committed = 0
-
+    # 先收集本执行窗口内所有候选（按 start_time 排序，保证依赖链前驱先处理）
+    candidates: List = []
     for sat_id, tasks in solution.satellite_schedules.items():
         for st in tasks:
-            # 只锁定本执行窗口内开始的任务（且未被之前锁定过的）
             if st.task_id in committed_task_ids:
                 continue
-            if st.start_time >= execution_start and st.start_time < execution_end:
-                # 锁定此任务
-                committed_task_ids.add(st.task_id)
-                committed_solution.add_task(sat_id, st)
+            if execution_start <= st.start_time < execution_end:
+                candidates.append(st)
 
-                # 在全局卫星上标记占用
-                g_sat = global_satellites[sat_id]
-                # 查找全局窗口中匹配的窗口并标记占用
-                for gw in g_sat.windows:
-                    if (gw.ship_id == st.demand_task.ship_id
-                            and gw.start_time <= st.start_time
-                            and gw.end_time >= st.end_time):
-                        if gw.is_available(st.start_time, st.end_time):
-                            gw.occupy(st.start_time, st.end_time)
-                        break
+    # 按 start_time 升序排序，让时间早的（通常是前驱）先被锁定
+    candidates.sort(key=lambda x: x.start_time)
 
-                # 将锁定任务加入全局卫星的 scheduled_tasks
-                if not any(x.task_id == st.task_id
-                           for x in g_sat.scheduled_tasks):
-                    g_sat.add_scheduled_task(st)
+    newly_committed = 0
 
-                newly_committed += 1
+    for st in candidates:
+        task = st.demand_task
+
+        # ── 依赖检查：所有前序任务必须已在 committed_solution 中且已结束 ──
+        # 注：TRACK 任务的 prev_track_task 就是 dependency_list[0]，无需单独检查
+        deps_satisfied = True
+        for dep in task.dependency_list:
+            if dep.task_id not in committed_task_ids:
+                # 前序尚未锁定 → 不能锁定本任务，否则将来可能产生 C3/C1 违反
+                deps_satisfied = False
+                break
+            # 前序已锁定，校验其结束时间 ≤ 本任务开始时间
+            dep_st = committed_solution.task_id_to_scheduled.get(dep.task_id)
+            if dep_st and dep_st.end_time > st.start_time:
+                # 时间顺序错误：前序比本任务结束得更晚
+                deps_satisfied = False
+                break
+
+        if not deps_satisfied:
+            continue
+
+        # ── 通过所有检查，锁定此任务 ──
+        committed_task_ids.add(st.task_id)
+        committed_solution.add_task(st.satellite_id, st)
+
+        # 在全局卫星上标记占用
+        g_sat = global_satellites[st.satellite_id]
+        for gw in g_sat.windows:
+            if (gw.ship_id == st.demand_task.ship_id
+                    and gw.start_time <= st.start_time
+                    and gw.end_time >= st.end_time):
+                if gw.is_available(st.start_time, st.end_time):
+                    gw.occupy(st.start_time, st.end_time)
+                break
+
+        # 将锁定任务加入全局卫星的 scheduled_tasks
+        if not any(x.task_id == st.task_id for x in g_sat.scheduled_tasks):
+            g_sat.add_scheduled_task(st)
+
+        newly_committed += 1
 
     return newly_committed
 
@@ -832,10 +869,10 @@ def run_rhc():
     # 因此规划区间为 [86400, 172800)，时长仍为 86400s（24h）
     controller = RHCController(
         time_offset=86400.0,      # 窗口数据起始时间偏移（秒）
-        total_duration=86400.0,   # 规划总时长 24小时
+        total_duration=86400.0,   # 规划总时长 24小时（验证用，原24h=86400.0）
         horizon_length=10800.0,   # 规划窗口 3小时
         execution_step=3600.0,    # 执行步长 1小时
-        moalns_iterations=2000,   # 每步MOALNS迭代数（可调）
+        moalns_iterations=2000,    # 每步MOALNS迭代数（验证用，原2000）
         num_ships=100,
         num_satellites=12,
         csv_path=r"D:\desktop\data\全球\100艘船的航迹\ShipTraj.csv",
