@@ -239,9 +239,14 @@ class GreedyProfitRepair(RepairHeu):
         return added_profit
 
     def _compute_time_window(self, task: Task, solution: Solution) -> Tuple[float, float]:
-        """根据依赖和跟踪约束计算任务允许的开始时间范围"""
+        """
+        计算任务允许的开始时间范围 [earliest, latest]。
+        earliest 继承 task.earliest_start（由调用方根据规划窗口/依赖设置），
+        确保不早于规划窗口起点，避免 RHC 模式下任务被安排到窗口之前的时间。
+        """
         plan_duration = self.plan_duration
-        earliest = 0.0
+        # 继承调用方已算好的 earliest_start；未设置（=-1）时默认 0
+        earliest = task.earliest_start if task.earliest_start >= 0 else 0.0
         latest = plan_duration - task.duration
 
         # 依赖约束：必须在所有依赖结束后才能开始
@@ -250,8 +255,8 @@ class GreedyProfitRepair(RepairHeu):
             if dep_st:
                 earliest = max(earliest, dep_st.end_time)
 
-        # 跨踪任务时间约束（C1 已放宽，只保留前序结束后开始）
-        if task.task_type == "TRACK" and task.prev_track_task:
+        # 跟踪任务前序约束（只要求在前序结束后开始，收益函数负责软惩罚时间偏差）
+        if task.task_type.value == "Track" and task.prev_track_task:
             prev_st = solution.task_id_to_scheduled.get(task.prev_track_task.task_id)
             if prev_st:
                 earliest = max(earliest, prev_st.end_time)
@@ -536,9 +541,13 @@ class RegretRepair(RepairHeu):
         return added_profit
 
     def _compute_time_window(self, task: Task, solution: Solution) -> Tuple[float, float]:
-        """根据依赖和跟踪约束计算任务允许的开始时间范围"""
+        """
+        计算任务允许的开始时间范围 [earliest, latest]。
+        earliest 继承 task.earliest_start（由调用方根据规划窗口/依赖设置），
+        确保不早于规划窗口起点。
+        """
         plan_duration = self.plan_duration
-        earliest = 0.0
+        earliest = task.earliest_start if task.earliest_start >= 0 else 0.0
         latest = plan_duration - task.duration
 
         for dep in task.dependency_list:
@@ -546,7 +555,6 @@ class RegretRepair(RepairHeu):
             if dep_st:
                 earliest = max(earliest, dep_st.end_time)
 
-        # 跨踪任务时间约束（C1 已放宽，只保留前序结束后开始）
         if task.task_type.value == "Track" and task.prev_track_task:
             prev_st = solution.task_id_to_scheduled.get(task.prev_track_task.task_id)
             if prev_st:

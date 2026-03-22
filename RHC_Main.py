@@ -245,10 +245,12 @@ def build_horizon_initial_solution(
                     L = prev_st.start_time + task.min_interval
                     earliest = max(earliest, prev_st.end_time)
 
+            # earliest 不能低于规划窗口起点（防止任务被安排到窗口数据之前的虚空时间）
+            earliest = max(earliest, horizon_start)
             if earliest > latest:
                 continue
 
-            task.earliest_start = earliest
+            task.earliest_start = earliest  # 供修复算子的 _compute_time_window 继承
             task.latest_start = latest
 
             # 在所有卫星中寻找最早可用窗口
@@ -609,7 +611,12 @@ class RHCController:
 
             print(f"  ★ 本步新锁定任务: {newly_committed}")
             print(f"  ★ 累计锁定任务: {len(self.committed_task_ids)}/{total_tasks}")
-            print(f"  ★ 累计收益: {self.committed_solution.total_profit:.2f}")
+            # 计算含奖励的完整收益（与MOALNS优化目标一致）
+            from Main import compute_objective
+            full_obj, raw_p, bonus = compute_objective(
+                self.committed_solution, self.all_ships, self.global_satellites)
+            print(f"  ★ 累计原始收益: {self.committed_solution.total_profit:.2f}  "
+                  f"奖励: {bonus:.2f}  含奖励总收益: {full_obj:.2f}")
 
             # 统计
             self.step_stats.append({
@@ -633,7 +640,12 @@ class RHCController:
         print("=" * 70)
         print(f"  总步数          : {step_num}")
         print(f"  锁定任务总数    : {len(self.committed_task_ids)}/{total_tasks}")
-        print(f"  总收益          : {self.committed_solution.total_profit:.2f}")
+        from Main import compute_objective
+        final_obj, final_raw, final_bonus = compute_objective(
+            self.committed_solution, self.all_ships, self.global_satellites)
+        print(f"  原始任务收益    : {final_raw:.2f}")
+        print(f"  组合/覆盖奖励   : {final_bonus:.2f}")
+        print(f"  总收益（含奖励）: {final_obj:.2f}")
         coverage = len(self.committed_task_ids) / total_tasks * 100
         print(f"  任务覆盖率      : {coverage:.2f}%")
 

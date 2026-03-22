@@ -608,8 +608,21 @@ class MOALNSOptimizer:
                     if st is None:
                         continue
                     self.satellites[st.satellite_id].remove_scheduled_task(tid)
-                    if st.window is not None:
-                        interval = (st.start_time, st.end_time)
+                    # 释放窗口占用：重新在当前卫星的窗口列表中匹配，
+                    # 不依赖 st.window（RHC 跨步后该引用可能指向已失效的旧时域窗口对象）
+                    interval = (st.start_time, st.end_time)
+                    released = False
+                    for w in self.satellites[st.satellite_id].windows:
+                        if (w.ship_id == st.demand_task.ship_id
+                                and w.start_time <= st.start_time
+                                and w.end_time >= st.end_time
+                                and interval in w.occupied_intervals):
+                            w.occupied_intervals.remove(interval)
+                            st.window = w
+                            released = True
+                            break
+                    if not released and st.window is not None:
+                        # 兜底：尝试原 window 引用
                         if interval in st.window.occupied_intervals:
                             st.window.occupied_intervals.remove(interval)
                     bank.append(st.demand_task)
@@ -814,15 +827,30 @@ class MOALNSOptimizer:
                 continue
             sat = self.satellites[sat_id]
             for st in tasks:
-                # 在当前卫星的窗口中匹配（按 ship_id + 时间范围）
+                # 在当前卫星的窗口中匹配（按 ship_id + 时间范围，允许边界相等）
+                matched = False
                 for w in sat.windows:
                     if (w.ship_id == st.demand_task.ship_id
                             and w.start_time <= st.start_time
                             and w.end_time >= st.end_time):
-                        w.occupied_intervals.append((st.start_time, st.end_time))
-                        w.occupied_intervals.sort()
-                        st.window = w  # 更新引用指向当前卫星的窗口
+                        if w.is_available(st.start_time, st.end_time):
+                            w.occupied_intervals.append((st.start_time, st.end_time))
+                            w.occupied_intervals.sort()
+                        st.window = w
+                        matched = True
                         break
+                if not matched:
+                    # 找不到精确包含的窗口时，找 ship_id 相同且时间最接近的窗口
+                    candidates = [w for w in sat.windows
+                                  if w.ship_id == st.demand_task.ship_id
+                                  and w.start_time <= st.start_time + 1
+                                  and w.end_time >= st.end_time - 1]
+                    if candidates:
+                        w = min(candidates, key=lambda x: abs(x.start_time - st.start_time))
+                        if w.is_available(st.start_time, st.end_time):
+                            w.occupied_intervals.append((st.start_time, st.end_time))
+                            w.occupied_intervals.sort()
+                        st.window = w
 
         # RHC: 恢复冻结任务的窗口占用
         for fst in self.frozen_tasks:
