@@ -438,12 +438,15 @@ class MOALNSOptimizer:
                  all_ships: list,
                  plan_duration: float = 86100,
                  archive_max_size: int = 100,
-                 random_seed: int = 42):
+                 random_seed: int = 42,
+                 frozen_tasks: List[ScheduledTask] = None):
         self.satellites = satellites
         self.successor_map = successor_map
         self.all_ships = all_ships
         self.plan_duration = plan_duration
         self.rng = random.Random(random_seed)
+        # RHC模式下的冻结任务（已锁定任务，不可被破坏，恢复时需保留）
+        self.frozen_tasks: List[ScheduledTask] = frozen_tasks or []
 
         # 初始化算子池
         self.destroy_ops = [
@@ -453,8 +456,8 @@ class MOALNSOptimizer:
             ShipClusterDestroy(),
         ]
         self.repair_ops = [
-            GreedyProfitRepair(self.satellites),
-            RegretRepair(self.satellites),
+            GreedyProfitRepair(self.satellites, plan_duration=self.plan_duration),
+            RegretRepair(self.satellites, plan_duration=self.plan_duration),
         ]
 
         # 算子权重和分数
@@ -798,20 +801,52 @@ class MOALNSOptimizer:
                     w.occupied_intervals = list(snapshot[wid])
 
     def _restore_windows_from_sol(self, sol: Solution) -> None:
-        """根据 sol 中的已调度任务，重建所有窗口的 occupied_intervals。"""
+        """根据 sol 中的已调度任务，重建所有窗口的 occupied_intervals。
+        不依赖 st.window 引用（RHC 模式下引用可能失效），
+        改为遍历卫星的窗口列表匹配。"""
         for sat in self.satellites:
             for w in sat.windows:
                 w.occupied_intervals = []
+
+        # 恢复 sol.satellite_schedules 中任务的窗口占用
         for sat_id, tasks in sol.satellite_schedules.items():
+            if sat_id >= len(self.satellites):
+                continue
+            sat = self.satellites[sat_id]
             for st in tasks:
-                if st.window is not None:
-                    st.window.occupied_intervals.append((st.start_time, st.end_time))
-                    st.window.occupied_intervals.sort()
+                # 在当前卫星的窗口中匹配（按 ship_id + 时间范围）
+                for w in sat.windows:
+                    if (w.ship_id == st.demand_task.ship_id
+                            and w.start_time <= st.start_time
+                            and w.end_time >= st.end_time):
+                        w.occupied_intervals.append((st.start_time, st.end_time))
+                        w.occupied_intervals.sort()
+                        st.window = w  # 更新引用指向当前卫星的窗口
+                        break
+
+        # RHC: 恢复冻结任务的窗口占用
+        for fst in self.frozen_tasks:
+            sat_id = fst.satellite_id
+            if sat_id < len(self.satellites):
+                for w in self.satellites[sat_id].windows:
+                    if w.ship_id == fst.demand_task.ship_id:
+                        w_s = max(fst.start_time, w.start_time)
+                        w_e = min(fst.end_time, w.end_time)
+                        if w_s < w_e and w.is_available(w_s, w_e):
+                            w.occupy(w_s, w_e)
 
     def _sync_satellites(self, sol: Solution):
-        """将卫星的 scheduled_tasks 与 sol 同步。"""
+        """将卫星的 scheduled_tasks 与 sol 同步。
+        RHC模式下额外保留冻结任务。"""
         for sat in self.satellites:
             sat.scheduled_tasks = list(sol.satellite_schedules.get(sat.sat_id, []))
+            # RHC: 加回冻结任务
+            frozen_on_sat = [fst for fst in self.frozen_tasks
+                            if fst.satellite_id == sat.sat_id]
+            for fst in frozen_on_sat:
+                if not any(x.task_id == fst.task_id for x in sat.scheduled_tasks):
+                    sat.scheduled_tasks.append(fst)
+            sat.scheduled_tasks.sort(key=lambda x: x.start_time)
             sat.invalidate_cache()
 
 

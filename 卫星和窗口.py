@@ -90,7 +90,7 @@ def generate_satellites(num_sats: int = 12) -> List[Satellite]:
     生成 num_sats 颗卫星，每颗卫星从对应的单一文件中读取可见窗口数据。
     文件命名规则：access_windows_SAT-{sat_index}.csv
     """
-    base_dir = r"D:\desktop\data\输出"
+    base_dir = r"D:\desktop\data\输出-预测"
     satellites = []
 
     for sat_index in range(1, num_sats + 1):  # 文件名以1开始，但sat_id使用0-based

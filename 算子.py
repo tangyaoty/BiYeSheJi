@@ -24,8 +24,9 @@ class RandomDestroy(DestroyHeu):
 
     def destroy(self, solution: Solution, size_of_bank: int,#想要删除的任务数量
                 successor_map: Dict[int, List[int]], rng: random.Random) -> List[int]:
-        # 获取所有已调度任务ID
-        all_task_ids = list(solution.task_id_to_scheduled.keys())
+        # 获取所有已调度任务ID（排除冻结任务）
+        all_task_ids = [tid for tid in solution.task_id_to_scheduled.keys()
+                        if tid not in solution.frozen_task_ids]
         if not all_task_ids:
             return []
 
@@ -69,9 +70,11 @@ class ProfitDestroy(DestroyHeu):
 
     def destroy(self, solution: Solution, size_of_bank: int,
                 successor_map: Dict[int, List[int]], rng: random.Random) -> List[int]:
-        # 计算每个任务的收益，并加入随机扰动
+        # 计算每个任务的收益，并加入随机扰动（排除冻结任务）
         task_profits = []
         for tid, st in solution.task_id_to_scheduled.items():
+            if tid in solution.frozen_task_ids:
+                continue
             # 收益加随机扰动
             perturbed = st.profit * (1 + 0.1 * rng.random())  # 10%扰动
             task_profits.append((tid, perturbed))
@@ -122,8 +125,9 @@ class RepairHeu(ABC):
 
 class GreedyProfitRepair(RepairHeu):
     """按收益降序贪心插入，实时检查窗口、能源和冲突"""
-    def __init__(self, satellites: List[Satellite]):
+    def __init__(self, satellites: List[Satellite], plan_duration: float = 86400.0):
         super().__init__(0)
+        self.plan_duration = plan_duration
 
     def repair(self, solution: Solution, bank: List[Task],satellites:List[Satellite],
                successor_map: Dict[int, List[int]], rng: random.Random) -> float:
@@ -236,10 +240,7 @@ class GreedyProfitRepair(RepairHeu):
 
     def _compute_time_window(self, task: Task, solution: Solution) -> Tuple[float, float]:
         """根据依赖和跟踪约束计算任务允许的开始时间范围"""
-        # 默认周期为 86400 秒，可从外部传入，这里简单取全局最大值
-        # 更精确的方式是从规划周期获取，我们假设任务类已有 plan_duration 或由外部传入
-        # 这里简化：使用一个足够大的数（如 86400）
-        plan_duration = 86400.0
+        plan_duration = self.plan_duration
         earliest = 0.0
         latest = plan_duration - task.duration
 
@@ -271,7 +272,9 @@ class TimeWindowDestroy(DestroyHeu):
 
     def destroy(self, solution: Solution, size_of_bank: int,
                 successor_map: Dict[int, List[int]], rng: random.Random) -> List[int]:
-        all_scheduled = list(solution.task_id_to_scheduled.values())
+        # 排除冻结任务
+        all_scheduled = [st for st in solution.task_id_to_scheduled.values()
+                         if st.task_id not in solution.frozen_task_ids]
         if not all_scheduled:
             return []
 
@@ -341,7 +344,9 @@ class ShipClusterDestroy(DestroyHeu):
 
     def destroy(self, solution: Solution, size_of_bank: int,
                 successor_map: Dict[int, List[int]], rng: random.Random) -> List[int]:
-        all_scheduled = list(solution.task_id_to_scheduled.values())
+        # 排除冻结任务
+        all_scheduled = [st for st in solution.task_id_to_scheduled.values()
+                         if st.task_id not in solution.frozen_task_ids]
         if not all_scheduled:
             return []
 
@@ -391,9 +396,10 @@ class RegretRepair(RepairHeu):
     最优与次优插入收益之差（遗憾值）。
     优先插入遗憾值最大的任务，避免贪心策略的局部最优。
     """
-    def __init__(self, satellites: List[Satellite], k: int = 2):
+    def __init__(self, satellites: List[Satellite], k: int = 2, plan_duration: float = 86400.0):
         super().__init__(1)
         self.k = k  # 考虑前k优位置
+        self.plan_duration = plan_duration
 
     def repair(self, solution: Solution, bank: List[Task], satellites: List[Satellite],
                successor_map: Dict[int, List[int]], rng: random.Random) -> float:
@@ -531,7 +537,7 @@ class RegretRepair(RepairHeu):
 
     def _compute_time_window(self, task: Task, solution: Solution) -> Tuple[float, float]:
         """根据依赖和跟踪约束计算任务允许的开始时间范围"""
-        plan_duration = 86400.0
+        plan_duration = self.plan_duration
         earliest = 0.0
         latest = plan_duration - task.duration
 

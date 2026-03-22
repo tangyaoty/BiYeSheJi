@@ -307,6 +307,8 @@ class Solution:
         self.task_id_to_scheduled: Dict[int, ScheduledTask] = {}
         # 总收益（可缓存）
         self.total_profit: float = 0.0
+        # 冻结任务ID集合（RHC模式下，这些任务不可被破坏算子删除）
+        self.frozen_task_ids: set = set()
 
     def add_task(self, sat_id: int, scheduled_task: ScheduledTask):
         """向解中添加一个任务（插入到对应卫星的列表中，保持时间顺序）"""
@@ -322,9 +324,12 @@ class Solution:
         self.total_profit += scheduled_task.profit
 
     def remove_task(self, task_id: int) -> Optional[ScheduledTask]:
-        """从解中移除指定任务，返回被移除的任务对象（如果存在）"""
+        """从解中移除指定任务，返回被移除的任务对象（如果存在）。
+        冻结任务（frozen_task_ids 中的）不可被移除。"""
         if task_id not in self.task_id_to_scheduled:
             return None
+        if task_id in self.frozen_task_ids:
+            return None  # 保护已锁定任务
         st = self.task_id_to_scheduled[task_id]
         sat_id = st.satellite_id
         if sat_id in self.satellite_schedules:
@@ -351,6 +356,7 @@ class Solution:
         # 复制映射表
         new_sol.task_id_to_scheduled = self.task_id_to_scheduled.copy()
         new_sol.total_profit = self.total_profit
+        new_sol.frozen_task_ids = set(self.frozen_task_ids)
         return new_sol
     def calculate_total_profit(self) -> float:
         """

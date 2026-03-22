@@ -40,9 +40,10 @@ def generate_ships_and_tasks(
     # 提取所有经纬度，按顺序：纬度、经度、纬度、经度...
     positions = []
     # 从索引1开始，步长为2取纬度，经度是下一个索引
+    # 用 .iloc[i] 按列位置访问，避免列名为字符串时的 KeyError
     for i in range(1, len(row), 2):
-        lat = row[i]        # 纬度
-        lon = row[i + 1]    # 经度
+        lat = row.iloc[i]        # 纬度
+        lon = row.iloc[i + 1]    # 经度
         positions.append((lat, lon))
 
     assert len(positions) == num_ships, f"CSV中船舶数量应为{num_ships}，实际为{len(positions)}"
