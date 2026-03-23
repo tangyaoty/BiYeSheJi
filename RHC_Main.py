@@ -515,57 +515,120 @@ def parse_emergency_windows(filepath: str) -> Dict[str, Dict[int, List[Tuple[flo
 
 @dataclass
 class EmergencyEvent:
-    """突发紧急事件"""
+    """
+    突发紧急事件。两种类型：
+      event_type="ship_turn"       : 某艘船突然转向，需立即 SEEK（使用真实卫星窗口）
+      event_type="fixed_location"  : 固定地点突发（火灾等），使用 fixed_access_windows.txt 窗口
+    """
     event_id: int
     trigger_time: float          # 触发时刻（绝对时间，秒）
-    target_name: str             # 目标名称（对应 fixed_access_windows.txt 中的键）
-    duration: float = 180.0      # 任务持续时间（秒），默认 180 s
+    event_type: str = "ship_turn"  # "ship_turn" 或 "fixed_location"
+    ship_id: int = -1            # 船转向事件：船舶ID；固定地点事件：-1
+    target_name: str = ""        # 固定地点名称（"fixed_location"）或描述（"ship_turn"）
+    duration: float = 180.0      # SEEK 任务持续时间（秒），默认 180 s
     emergency_task_id: int = -1  # 分配的任务ID（运行时赋值）
     scheduled_time: float = -1.0 # 实际安排的开始时间（运行时赋值）
     scheduled_sat: int = -1      # 实际安排的卫星（运行时赋值）
     is_handled: bool = False     # 是否已处理
 
 
-def generate_random_emergency(
-    time_offset: float,
-    total_duration: float,
+def generate_fixed_location_events(
     emergency_windows: Dict[str, Dict[int, List[Tuple[float, float]]]],
+    seed: Optional[int] = None,
+    num_events: int = 10,
+    t_start: float = 86400.0,
+    t_stop: float = 172200.0,
+    start_id: int = 1,
+) -> List[EmergencyEvent]:
+    """
+    在 [t_start, t_stop) 内均匀生成固定地点突发任务事件。
+
+    从 emergency_windows 的所有目标名称中轮流选取，
+    等分成 num_events 段，每段内随机取一个触发时刻。
+
+    参数：
+      emergency_windows: parse_emergency_windows() 返回的字典（10个目标）
+      seed:        随机种子
+      num_events:  生成的事件数量（默认10，对应10个目标各一个）
+      t_start:     触发范围起始时刻（秒）
+      t_stop:      触发范围截止时刻（秒）
+      start_id:    event_id 起始值
+
+    返回：按 trigger_time 严格升序排列的 EmergencyEvent 列表
+    """
+    rng = random.Random(seed)
+    target_names = list(emergency_windows.keys())
+    if not target_names:
+        return []
+    # 打乱目标顺序后轮流分配
+    shuffled_targets = list(target_names)
+    rng.shuffle(shuffled_targets)
+
+    span    = t_stop - t_start
+    segment = span / num_events
+    events: List[EmergencyEvent] = []
+    for i in range(num_events):
+        seg_lo  = t_start + i * segment
+        seg_hi  = t_start + (i + 1) * segment
+        trigger = rng.uniform(seg_lo, seg_hi)
+        tname   = shuffled_targets[i % len(shuffled_targets)]
+        events.append(EmergencyEvent(
+            event_id=start_id + i,
+            trigger_time=trigger,
+            event_type="fixed_location",
+            ship_id=-1,
+            target_name=tname,
+        ))
+    events.sort(key=lambda e: e.trigger_time)
+    return events
+
+
+def generate_random_emergency(
+    all_ships: List[Ship],
     seed: Optional[int] = None,
     num_events: int = 1,
     t_start: float = 86400.0,
     t_stop:  float = 172200.0,
+    start_id: int = 1,
+    # 以下参数保留以兼容旧调用签名，但不再使用
+    time_offset: float = 86400.0,
+    total_duration: float = 86400.0,
+    emergency_windows: Optional[Dict] = None,
 ) -> List[EmergencyEvent]:
     """
-    在 [t_start, t_stop) 内均匀生成突发事件（每次触发必须按时间顺序）。
+    在 [t_start, t_stop) 内均匀生成"船突然转向"突发事件（event_type="ship_turn"）。
 
     算法：将 [t_start, t_stop) 等分成 num_events 段，每段内随机取一个时刻，
-    确保事件均匀分布且严格按时间升序排列。
+    船舶从 all_ships 中洗牌后轮流选取（确保均匀覆盖），
+    事件按 trigger_time 严格升序排列。
 
     参数：
-      time_offset / total_duration: 保留（兼容旧接口）
-      emergency_windows:  parse_emergency_windows() 的返回值（用于随机选目标）
-      seed:               随机种子
-      num_events:         生成的事件数量
-      t_start:            触发范围起始时刻（默认 86400 s）
-      t_stop:             触发范围截止时刻（默认 172200 s）
-    Returns:
-      按 trigger_time 严格升序排列的 EmergencyEvent 列表
+      all_ships:   全部船舶对象列表（从中随机选突发转向的船）
+      seed:        随机种子
+      num_events:  生成的事件数量
+      t_start:     触发范围起始时刻（秒，默认 86400）
+      t_stop:      触发范围截止时刻（秒，默认 172200）
+      start_id:    event_id 起始值
+
+    返回：按 trigger_time 严格升序排列的 EmergencyEvent 列表
     """
     rng = random.Random(seed)
-    targets = list(emergency_windows.keys())
+    shuffled_ships = list(all_ships)
+    rng.shuffle(shuffled_ships)
     span = t_stop - t_start
-    segment = span / num_events          # 每段宽度
+    segment = span / num_events
     events: List[EmergencyEvent] = []
     for i in range(num_events):
         seg_lo = t_start + i * segment
         seg_hi = t_start + (i + 1) * segment
         trigger = rng.uniform(seg_lo, seg_hi)
-        # 轮流选取目标，避免多个事件堆叠到同一目标
-        target = targets[i % len(targets)]
+        ship = shuffled_ships[i % len(shuffled_ships)]
         events.append(EmergencyEvent(
-            event_id=i + 1,
+            event_id=start_id + i,
             trigger_time=trigger,
-            target_name=target,
+            event_type="ship_turn",
+            ship_id=ship.ship_id,
+            target_name=f"船{ship.ship_id}突然转向",
         ))
     events.sort(key=lambda e: e.trigger_time)
     return events
@@ -575,60 +638,55 @@ def schedule_emergency_task(
     event: EmergencyEvent,
     trigger_time: float,
     replan_end: float,
-    emergency_windows: Dict[str, Dict[int, List[Tuple[float, float]]]],
+    emergency_task: Task,           # 已构建好的突发 SEEK 任务对象
     global_satellites: List[Satellite],
     committed_solution: Solution,
     committed_task_ids: Set[int],
     next_task_id: int,
 ) -> Tuple[Optional[ScheduledTask], int]:
     """
-    为突发事件安排紧急任务。
-    规则：在该目标所有可见窗口中，取最早满足条件的时隙（最高优先级）。
+    为突发转向事件安排紧急 SEEK 任务（最高优先级）。
+
+    使用该船在全局卫星上的真实可见窗口（ship_id 匹配），
+    在 [trigger_time, replan_end) 内找最早的空闲 duration 秒时隙。
 
     参数：
-      event:             突发事件对象
-      trigger_time:      事件触发时刻（绝对时间）
-      replan_end:        紧急重规划结束时间（trigger_time + 1800 s）
-      emergency_windows: 解析后的目标→卫星→窗口列表
-      global_satellites: 全局卫星对象列表
-      committed_solution / committed_task_ids: 已锁定解（用于 C5 检查）
-      next_task_id:      下一个可用任务ID
+      event:           突发事件对象（含 ship_id）
+      trigger_time:    事件触发时刻
+      replan_end:      紧急重规划截止时间
+      emergency_task:  已构建的突发 SEEK Task 对象
+      global_satellites: 全局卫星列表（窗口含 ship_id）
+      committed_solution / committed_task_ids: 已锁定解
+      next_task_id:    传入仅为兼容，本函数不分配新ID
 
-    返回：
-      (ScheduledTask | None, 更新后的 next_task_id)
+    返回：(ScheduledTask | None, next_task_id 不变)
     """
-    target_wins = emergency_windows.get(event.target_name, {})
     duration    = event.duration
+    ship_id     = event.ship_id
 
     best_start  = float("inf")
     best_sat_id = -1
-    best_win    = None
+    best_gw     = None
 
-    for sat_id_1based, win_list in target_wins.items():
-        sat_idx = sat_id_1based - 1          # 0-based 索引
-        if sat_idx < 0 or sat_idx >= len(global_satellites):
-            continue
-        g_sat = global_satellites[sat_idx]
-
-        for ws, we in win_list:
-            # 窗口必须与 [trigger_time, replan_end) 有交叠
-            if we <= trigger_time or ws >= replan_end:
+    for sat_idx, g_sat in enumerate(global_satellites):
+        for gw in g_sat.windows:
+            if gw.ship_id != ship_id:
+                continue
+            if gw.end_time <= trigger_time or gw.start_time >= replan_end:
                 continue
 
-            # 在窗口内找最早空闲片段（C5 检查）
-            effective_start = max(ws, trigger_time)
-            effective_end   = min(we, replan_end)
-
+            effective_start = max(gw.start_time, trigger_time)
+            effective_end   = min(gw.end_time,   replan_end)
             if effective_end - effective_start < duration:
                 continue
 
-            # 枚举空闲区间（借助全局卫星任务列表模拟 get_free_intervals 逻辑）
+            # C5：用全局卫星已调度任务枚举占用区间
             occupied = sorted(
                 [(st.start_time, st.end_time) for st in g_sat.scheduled_tasks
-                 if not (st.end_time <= effective_start or st.start_time >= effective_end)],
+                 if not (st.end_time <= effective_start
+                         or st.start_time >= effective_end)],
                 key=lambda x: x[0]
             )
-            # 合并占用区间
             merged: List[Tuple[float, float]] = []
             for os_, oe in occupied:
                 cs, ce = max(os_, effective_start), min(oe, effective_end)
@@ -639,47 +697,23 @@ def schedule_emergency_task(
                 else:
                     merged.append((cs, ce))
 
-            # 切割空闲区间
             cursor = effective_start
+            cand   = None
             for occ_s, occ_e in merged:
                 if cursor < occ_s and occ_s - cursor >= duration:
                     cand = cursor
-                    if cand < best_start:
-                        best_start  = cand
-                        best_sat_id = sat_idx
-                        best_win    = (ws, we)
-                    break  # 取该窗口最早可用即可
+                    break
                 cursor = max(cursor, occ_e)
-            else:
-                # 最后一段空闲
-                if effective_end - cursor >= duration:
-                    cand = cursor
-                    if cand < best_start:
-                        best_start  = cand
-                        best_sat_id = sat_idx
-                        best_win    = (ws, we)
+            if cand is None and effective_end - cursor >= duration:
+                cand = cursor
+
+            if cand is not None and cand < best_start:
+                best_start  = cand
+                best_sat_id = sat_idx
+                best_gw     = gw
 
     if best_sat_id == -1:
         return None, next_task_id
-
-    # 构建紧急 Task 和 ScheduledTask
-    emergency_ship = Ship(
-        ship_id=-(event.event_id),   # 负ID标识突发目标
-        ship_type=ShipType.TYPE_A,
-        latitude=0.0,
-        longitude=0.0,
-    )
-    emergency_task = Task(
-        task_id=next_task_id,
-        freq=0,
-        ship=emergency_ship,
-        duration=duration,
-        min_interval=0.0,
-        task_type=TaskType.SEEK,
-        dependency_list=[],
-    )
-    emergency_task.profit = 10.0   # 高收益权重
-    next_task_id += 1
 
     end_time = best_start + duration
     st = ScheduledTask(
@@ -690,20 +724,106 @@ def schedule_emergency_task(
     )
     st.profit = emergency_task.profit
 
-    # 更新全局卫星占用
+    # 更新全局卫星占用与调度状态
     g_sat = global_satellites[best_sat_id]
     g_sat.add_scheduled_task(st)
-    # 标记窗口占用（如果找得到对应全局窗口）
-    if best_win:
-        for gw in g_sat.windows:
-            if (gw.ship_id == emergency_ship.ship_id
-                    and gw.start_time <= best_start
-                    and gw.end_time >= end_time):
-                if gw.is_available(best_start, end_time):
-                    gw.occupy(best_start, end_time)
-                break
+    if best_gw and best_gw.is_available(best_start, end_time):
+        best_gw.occupy(best_start, end_time)
 
-    # 锁定
+    # 锁定到已提交解
+    committed_solution.add_task(best_sat_id, st)
+    committed_task_ids.add(st.task_id)
+
+    event.emergency_task_id = st.task_id
+    event.scheduled_time    = best_start
+    event.scheduled_sat     = best_sat_id
+    event.is_handled        = True
+
+    return st, next_task_id
+
+
+def schedule_fixed_location_task(
+    event: "EmergencyEvent",
+    trigger_time: float,
+    replan_end: float,
+    emergency_task: Task,
+    emergency_windows: Dict[str, Dict[int, List[Tuple[float, float]]]],
+    global_satellites: List[Satellite],
+    committed_solution: Solution,
+    committed_task_ids: Set[int],
+    next_task_id: int,
+) -> Tuple[Optional[ScheduledTask], int]:
+    """
+    为固定地点突发任务安排紧急时隙（最高优先级）。
+
+    使用 emergency_windows[event.target_name] 中的卫星可见窗口，
+    在 [trigger_time, replan_end) 内找最早的空闲 duration 秒时隙。
+
+    返回：(ScheduledTask | None, next_task_id 不变)
+    """
+    target_wins = emergency_windows.get(event.target_name, {})
+    duration    = event.duration
+
+    best_start  = float("inf")
+    best_sat_id = -1
+
+    for sat_id_1based, win_list in target_wins.items():
+        sat_idx = sat_id_1based - 1
+        if sat_idx < 0 or sat_idx >= len(global_satellites):
+            continue
+        g_sat = global_satellites[sat_idx]
+
+        for ws, we in win_list:
+            if we <= trigger_time or ws >= replan_end:
+                continue
+            effective_start = max(ws, trigger_time)
+            effective_end   = min(we, replan_end)
+            if effective_end - effective_start < duration:
+                continue
+
+            occupied = sorted(
+                [(st.start_time, st.end_time) for st in g_sat.scheduled_tasks
+                 if not (st.end_time <= effective_start or st.start_time >= effective_end)],
+                key=lambda x: x[0]
+            )
+            merged: List[Tuple[float, float]] = []
+            for os_, oe in occupied:
+                cs, ce = max(os_, effective_start), min(oe, effective_end)
+                if cs >= ce:
+                    continue
+                if merged and cs <= merged[-1][1]:
+                    merged[-1] = (merged[-1][0], max(merged[-1][1], ce))
+                else:
+                    merged.append((cs, ce))
+
+            cursor = effective_start
+            cand   = None
+            for occ_s, occ_e in merged:
+                if cursor < occ_s and occ_s - cursor >= duration:
+                    cand = cursor
+                    break
+                cursor = max(cursor, occ_e)
+            if cand is None and effective_end - cursor >= duration:
+                cand = cursor
+
+            if cand is not None and cand < best_start:
+                best_start  = cand
+                best_sat_id = sat_idx
+
+    if best_sat_id == -1:
+        return None, next_task_id
+
+    end_time = best_start + duration
+    st = ScheduledTask(
+        demand_task=emergency_task,
+        satellite_id=best_sat_id,
+        start_time=best_start,
+        end_time=end_time,
+    )
+    st.profit = emergency_task.profit
+
+    g_sat = global_satellites[best_sat_id]
+    g_sat.add_scheduled_task(st)
     committed_solution.add_task(best_sat_id, st)
     committed_task_ids.add(st.task_id)
 
@@ -731,7 +851,7 @@ class RHCController:
       emergency_horizon: 突发事件触发后的紧急重规划窗口长度（秒），默认 1800（30min）
       emergency_execution: 紧急重规划后的执行步长（秒），默认 1800（30min，全部执行完）
       emergency_windows_file: fixed_access_windows.txt 的路径
-      num_emergency_events: 模拟的突发事件数量，默认 1
+      num_emergency_events: 每类突发事件数量（固定地点 + 船转向各此数），默认 10，共 20 个
     """
 
     def __init__(
@@ -749,7 +869,7 @@ class RHCController:
         emergency_horizon: float = 1800.0,
         emergency_execution: float = 1800.0,
         emergency_windows_file: str = r"D:\desktop\data\fixed_access_windows.txt",
-        num_emergency_events: int = 1,
+        num_emergency_events: int = 10,
     ):
         self.time_offset = time_offset        # 规划起始时间（与窗口数据的时间基准对齐）
         self.total_duration = total_duration
@@ -795,7 +915,7 @@ class RHCController:
         print(f"  规划窗口长度 H  : {self.horizon_length/3600:.1f} 小时 ({self.horizon_length:.0f} s)")
         print(f"  执行步长 Δ      : {self.execution_step/3600:.1f} 小时 ({self.execution_step:.0f} s)")
         print(f"  每步MOALNS迭代  : {self.moalns_iterations}")
-        print(f"  突发事件数量    : {self.num_emergency_events}")
+        print(f"  突发事件数量    : 固定地点 {self.num_emergency_events} + 船转向 {self.num_emergency_events} = {self.num_emergency_events*2} 个")
         print(f"  紧急重规划窗口  : {self.emergency_horizon/60:.0f} 分钟")
         print("=" * 70)
 
@@ -827,30 +947,54 @@ class RHCController:
         for tt, cnt in type_counts.items():
             print(f"  {tt}: {cnt}")
 
-        # ── 1b. 解析突发事件窗口并生成随机事件 ─────────────────
+        # ── 1b. 解析固定地点窗口 & 生成双类型突发事件（共20个） ─────────
         emergency_windows: Dict = {}
         pending_events: List[EmergencyEvent] = []
-        if self.num_emergency_events > 0 and os.path.exists(self.emergency_windows_file):
-            print(f"\n[初始化] 解析突发事件窗口文件: {self.emergency_windows_file}")
-            emergency_windows = parse_emergency_windows(self.emergency_windows_file)
-            print(f"  共解析 {len(emergency_windows)} 个备选目标")
-            pending_events = generate_random_emergency(
-                time_offset=self.time_offset,
-                total_duration=self.total_duration,
+        if self.num_emergency_events > 0:
+            # 1) 解析固定地点窗口文件
+            try:
+                emergency_windows = parse_emergency_windows(self.emergency_windows_file)
+                print(f"\n[初始化] 解析固定地点窗口文件: {len(emergency_windows)} 个目标")
+            except Exception as ex:
+                print(f"\n[初始化] 警告: 无法解析固定地点窗口文件: {ex}")
+                emergency_windows = {}
+
+            # 2) 生成 10 个固定地点突发事件（event_id 1..10）
+            num_fixed = self.num_emergency_events
+            fixed_events = generate_fixed_location_events(
                 emergency_windows=emergency_windows,
-                seed=self.random_seed + 9999,
-                num_events=self.num_emergency_events,
-                t_start=86400.0,    # 触发范围起点（固定）
-                t_stop=172200.0,    # 触发范围终点（固定，= 86400 + 85800）
+                seed=self.random_seed + 1111,
+                num_events=num_fixed,
+                t_start=86400.0,
+                t_stop=172200.0,
+                start_id=1,
             )
+
+            # 3) 生成 10 个船转向突发事件（event_id 11..20）
+            ship_events = generate_random_emergency(
+                all_ships=self.all_ships,
+                seed=self.random_seed + 9999,
+                num_events=num_fixed,
+                t_start=86400.0,
+                t_stop=172200.0,
+                start_id=num_fixed + 1,
+            )
+
+            # 4) 合并并按触发时刻排序，重新分配连续 event_id
+            all_events = sorted(fixed_events + ship_events, key=lambda e: e.trigger_time)
+            for idx, ev in enumerate(all_events):
+                ev.event_id = idx + 1
+            pending_events = all_events
+
+            print(f"[初始化] 突发事件共 {len(pending_events)} 个"
+                  f"（{num_fixed} 固定地点 + {num_fixed} 船转向）"
+                  f"，均匀分布在 86400s~172200s:")
             for ev in pending_events:
-                rel_t = (ev.trigger_time - self.time_offset) / 3600
-                print(f"  事件#{ev.event_id}: 触发时刻 +{rel_t:.2f}h "
-                      f"({ev.trigger_time:.1f}s)  目标: {ev.target_name}")
+                rel_t  = (ev.trigger_time - self.time_offset) / 3600
+                e_type = "固定地点" if ev.event_type == "fixed_location" else "船转向 "
+                print(f"  事件#{ev.event_id:02d} [{e_type}] +{rel_t:.2f}h"
+                      f" ({ev.trigger_time:.1f}s) → {ev.target_name}")
             self.emergency_events = list(pending_events)
-        else:
-            if self.num_emergency_events > 0:
-                print(f"\n[警告] 突发事件窗口文件不存在: {self.emergency_windows_file}，跳过事件生成。")
 
         # ── 2. 滚动时域主循环 ─────────────────────────────────
         # t_current 从 time_offset 开始，到 time_offset+total_duration 结束
@@ -1053,17 +1197,22 @@ class RHCController:
 
         # 突发事件汇总
         if self.emergency_events:
-            print(f"\n  突发事件处理汇总 ({len(self.emergency_events)} 个):")
+            n_fixed = sum(1 for e in self.emergency_events if e.event_type == "fixed_location")
+            n_ship  = sum(1 for e in self.emergency_events if e.event_type == "ship_turn")
+            n_ok    = sum(1 for e in self.emergency_events if e.is_handled)
+            print(f"\n  突发事件处理汇总 ({len(self.emergency_events)} 个:"
+                  f" {n_fixed} 固定地点 + {n_ship} 船转向，成功安排 {n_ok} 个):")
             for ev in self.emergency_events:
                 rel_trigger = (ev.trigger_time - self.time_offset) / 3600
+                e_type_lbl  = "固定" if ev.event_type == "fixed_location" else "转向"
                 if ev.is_handled:
                     rel_sched = (ev.scheduled_time - self.time_offset) / 3600
-                    print(f"    事件#{ev.event_id} [{ev.target_name}] "
+                    print(f"    事件#{ev.event_id:02d} [{e_type_lbl}] {ev.target_name} "
                           f"触发+{rel_trigger:.2f}h → "
-                          f"SAT-{ev.scheduled_sat+1:02d} 安排于 +{rel_sched:.3f}h "
+                          f"SAT-{ev.scheduled_sat+1:02d} +{rel_sched:.3f}h "
                           f"(任务ID={ev.emergency_task_id})")
                 else:
-                    print(f"    事件#{ev.event_id} [{ev.target_name}] "
+                    print(f"    事件#{ev.event_id:02d} [{e_type_lbl}] {ev.target_name} "
                           f"触发+{rel_trigger:.2f}h → ✗ 未找到可用窗口（无法安排）")
 
         print("=" * 70)
@@ -1083,9 +1232,13 @@ class RHCController:
         """
         处理突发事件，执行紧急即时重规划（30 min 窗口）。
 
+        支持两种事件类型：
+          event_type="ship_turn"      : 船突然转向，使用真实卫星窗口（ship_id 匹配）
+          event_type="fixed_location" : 固定地点突发，使用 emergency_windows 字典窗口
+
         流程：
           1. 以事件触发时刻为新 t_current
-          2. 安排紧急任务（最高优先级，放在所有可见窗口的最前面）
+          2. 构建紧急 SEEK 任务并安排（最高优先级）
           3. 以 [trigger_time, trigger_time + emergency_horizon) 为规划窗口运行 MOALNS
           4. 锁定 [trigger_time, trigger_time + emergency_execution) 内的任务
           5. 返回 trigger_time + emergency_execution（新的 t_current）
@@ -1096,42 +1249,109 @@ class RHCController:
         e_horizon_end = min(trigger_time + self.emergency_horizon, t_end)
         e_exec_end    = min(trigger_time + self.emergency_execution, t_end)
 
-        rel_t = (trigger_time - self.time_offset) / 3600
+        rel_t  = (trigger_time - self.time_offset) / 3600
+        e_type_label = "固定地点突发" if event.event_type == "fixed_location" else "船转向突发"
         print(f"\n{'★' * 70}")
-        print(f"  ★ 突发事件触发！事件#{event.event_id}: {event.target_name}")
+        print(f"  ★ [{e_type_label}] 事件#{event.event_id}: {event.target_name}")
         print(f"  ★ 触发时刻: +{rel_t:.3f}h ({trigger_time:.1f}s)")
         print(f"  ★ 紧急重规划窗口: [{trigger_time:.0f}s, {e_horizon_end:.0f}s) "
               f"(+{(e_horizon_end-trigger_time)/60:.0f} min)")
         print(f"{'★' * 70}")
 
-        # ── E1. 安排紧急任务（最高优先级） ──────────────────────
-        em_st, self._next_emergency_task_id = schedule_emergency_task(
-            event=event,
-            trigger_time=trigger_time,
-            replan_end=e_horizon_end,
-            emergency_windows=emergency_windows,
-            global_satellites=self.global_satellites,
-            committed_solution=self.committed_solution,
-            committed_task_ids=self.committed_task_ids,
-            next_task_id=self._next_emergency_task_id,
-        )
+        # ── 构建紧急 SEEK 任务 ─────────────────────────────────
+        em_task_id = self._next_emergency_task_id
+        self._next_emergency_task_id -= 1
+
+        if event.event_type == "ship_turn":
+            # 船转向：使用真实船对象，注入其任务池
+            event_ship = next(
+                (s for s in self.all_ships if s.ship_id == event.ship_id), None)
+            if event_ship is None:
+                print(f"  ★ 警告: 找不到船ID={event.ship_id}，跳过本次事件！")
+                return e_exec_end
+            em_task = Task(
+                task_id=em_task_id,
+                freq=0,
+                ship=event_ship,
+                duration=event.duration,
+                min_interval=0.0,
+                task_type=TaskType.SEEK,
+                dependency_list=[],
+            )
+            em_task.profit         = 10.0
+            em_task.earliest_start = trigger_time
+            em_task.latest_start   = e_horizon_end - event.duration
+            # 注入任务池和后继映射（让普通 MOALNS 也能调度它）
+            event_ship.tasks.append(em_task)
+            self.all_tasks.append(em_task)
+            self.successor_map[em_task_id] = []
+            print(f"  ★ 突发 SEEK 任务已创建: task_id={em_task_id}"
+                  f" 船{event.ship_id} duration={event.duration}s profit=10.0")
+
+            # 安排紧急时隙（使用 schedule_emergency_task，按 ship_id 匹配窗口）
+            em_st, _ = schedule_emergency_task(
+                event=event,
+                trigger_time=trigger_time,
+                replan_end=e_horizon_end,
+                emergency_task=em_task,
+                global_satellites=self.global_satellites,
+                committed_solution=self.committed_solution,
+                committed_task_ids=self.committed_task_ids,
+                next_task_id=self._next_emergency_task_id,
+            )
+
+        else:  # event_type == "fixed_location"
+            # 固定地点：构造虚拟船对象（负ID），不注入全局任务池（不影响正常调度）
+            virtual_ship = Ship(
+                ship_id=em_task_id,   # 负ID，标识虚拟目标
+                ship_type=ShipType.TYPE_A,
+                latitude=0.0,
+                longitude=0.0,
+            )
+            em_task = Task(
+                task_id=em_task_id,
+                freq=0,
+                ship=virtual_ship,
+                duration=event.duration,
+                min_interval=0.0,
+                task_type=TaskType.SEEK,
+                dependency_list=[],
+            )
+            em_task.profit         = 10.0
+            em_task.earliest_start = trigger_time
+            em_task.latest_start   = e_horizon_end - event.duration
+            print(f"  ★ 固定地点 SEEK 任务已创建: task_id={em_task_id}"
+                  f" 目标={event.target_name} duration={event.duration}s profit=10.0")
+
+            # 安排紧急时隙（使用 schedule_fixed_location_task，按目标名称查窗口）
+            em_st, _ = schedule_fixed_location_task(
+                event=event,
+                trigger_time=trigger_time,
+                replan_end=e_horizon_end,
+                emergency_task=em_task,
+                emergency_windows=emergency_windows,
+                global_satellites=self.global_satellites,
+                committed_solution=self.committed_solution,
+                committed_task_ids=self.committed_task_ids,
+                next_task_id=self._next_emergency_task_id,
+            )
 
         if em_st is not None:
             rel_sched = (em_st.start_time - self.time_offset) / 3600
-            print(f"  ★ 紧急任务已安排: SAT-{em_st.satellite_id+1:02d} "
+            print(f"  ★ 紧急 SEEK 已安排: SAT-{em_st.satellite_id+1:02d} "
                   f"[{em_st.start_time:.0f}s, {em_st.end_time:.0f}s] "
                   f"(+{rel_sched:.3f}h) 收益={em_st.profit:.1f}")
         else:
-            print(f"  ★ 警告: 在紧急窗口内未找到可用时隙，紧急任务无法安排！")
+            print(f"  ★ 警告: 紧急窗口内未找到可用时隙，紧急 SEEK 无法立即安排！")
 
-        # ── E2. 在紧急窗口内运行普通 RHC 逻辑（含 MOALNS 优化） ──
+        # ── E3. 在紧急窗口内运行普通 RHC 逻辑（含 MOALNS 优化） ──
         # 截取本紧急时域的窗口
         e_horizon_sats = clip_windows_to_horizon(
             self.global_satellites, trigger_time, e_horizon_end)
         total_e_windows = sum(len(s.windows) for s in e_horizon_sats)
         print(f"  本紧急时域窗口总数: {total_e_windows}")
 
-        # 筛选候选任务
+        # 筛选候选任务（突发 SEEK 已被锁定，此处调度其余普通任务）
         e_eligible = get_eligible_tasks_for_horizon(
             self.all_ships, trigger_time, e_horizon_end,
             self.committed_task_ids, self.committed_solution)
