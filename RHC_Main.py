@@ -25,6 +25,13 @@ RHC_Main.py — 滚动时域控制（Receding Horizon Control）主入口
         安排成功，延迟 d 对应收益 = 20 - (20-5)*d/3600（触发后 1h 线性衰减到 5）
     【阶段3】全局兜底：整个剩余规划周期搜索，只要安排了 → 收益=5
   - 突发任务的可见窗口数据来自 fixed_access_windows.txt
+
+船突然转向事件（Ship Turn Event）处理逻辑：
+  - 事件触发后，在 [trigger_time, trigger_time+10min] 内搜索该船的任意可用窗口
+  - 窗口无类型区别（不按 win_type 过滤），只要该船有空闲时隙即可插入
+  - 【阶段1】10min 内找到空闲窗口 → 立即插入，收益=20
+  - 【推迟】10min 内无可用窗口 → 推迟到下一个 RHC 步骤起点作为最高优先级任务，收益=10
+  - 后续 TRACK 任务链收益不变
 """
 
 import sys
@@ -584,6 +591,75 @@ def generate_fixed_location_events(
 
 
 # ══════════════════════════════════════════════════════════════
+#  船突然转向事件
+# ══════════════════════════════════════════════════════════════
+
+@dataclass
+class ShipTurnEvent:
+    """
+    船突然转向事件。
+    发生时不重新计算轨迹（仍按原轨迹运行），但需要在原任务链中
+    强制插入一个新 SEEK 任务，之后再继续原 TRACK 链。
+    完成该突发 SEEK 任务收益固定为 10。
+    """
+    event_id: int
+    trigger_time: float          # 触发时刻（绝对时间，秒）
+    ship_id: int                 # 发生转向的船舶 ID
+    seek_task_id: int = -1       # 插入的新 SEEK 任务 ID（运行时赋值）
+    scheduled_time: float = -1.0 # 实际安排的开始时间
+    scheduled_sat: int = -1      # 实际安排的卫星
+    response_delay: float = -1.0 # 响应延迟（秒）
+    actual_profit: float = 0.0   # 实际获得收益
+    is_handled: bool = False     # 是否成功安排
+
+
+def generate_ship_turn_events(
+    all_ships: List['Ship'],
+    seed: Optional[int] = None,
+    num_events: int = 10,
+    t_start: float = 0.0,
+    t_stop: float = 86100.0,
+    start_id: int = 1001,
+) -> List[ShipTurnEvent]:
+    """
+    随机生成船突然转向事件。
+
+    从所有船中随机抽取 num_events 艘，在 [t_start, t_stop) 内均匀分段
+    各触发一次转向事件（每艘船最多触发一次）。
+
+    参数：
+      all_ships:   全部船舶列表
+      seed:        随机种子
+      num_events:  事件数量，默认 10
+      t_start:     触发范围起始时刻（秒）
+      t_stop:      触发范围截止时刻（秒）
+      start_id:    event_id 起始值（与 EmergencyEvent 错开）
+
+    返回：按 trigger_time 严格升序排列的 ShipTurnEvent 列表
+    """
+    rng = random.Random(seed)
+    ship_pool = list(all_ships)
+    rng.shuffle(ship_pool)
+    # 每艘船最多一次，取前 num_events 艘
+    chosen_ships = ship_pool[:num_events]
+
+    span    = t_stop - t_start
+    segment = span / num_events
+    events: List[ShipTurnEvent] = []
+    for i, ship in enumerate(chosen_ships):
+        seg_lo  = t_start + i * segment
+        seg_hi  = t_start + (i + 1) * segment
+        trigger = rng.uniform(seg_lo, seg_hi)
+        events.append(ShipTurnEvent(
+            event_id=start_id + i,
+            trigger_time=trigger,
+            ship_id=ship.ship_id,
+        ))
+    events.sort(key=lambda e: e.trigger_time)
+    return events
+
+
+# ══════════════════════════════════════════════════════════════
 #  RHC 主循环
 # ══════════════════════════════════════════════════════════════
 
@@ -614,6 +690,7 @@ class RHCController:
         output_dir: str = r"D:\desktop\毕设\pythonProject\Sea\results_rhc",
         emergency_windows_file: str = r"D:\desktop\data\fixed_access_windows.txt",
         num_emergency_events: int = 10,
+        num_ship_turn_events: int = 10,
     ):
         self.time_offset = time_offset        # 规划起始时间（与窗口数据的时间基准对齐）
         self.total_duration = total_duration
@@ -629,6 +706,7 @@ class RHCController:
         # 事件驱动重规划参数
         self.emergency_windows_file = emergency_windows_file
         self.num_emergency_events = num_emergency_events
+        self.num_ship_turn_events = num_ship_turn_events
 
         # 全局数据（在 run() 中初始化）
         self.all_ships: List[Ship] = []
@@ -644,6 +722,8 @@ class RHCController:
         self.step_stats: List[Dict] = []
         # 突发事件统计
         self.emergency_events: List[EmergencyEvent] = []
+        # 船转向事件统计
+        self.ship_turn_events: List[ShipTurnEvent] = []
         # 用于分配唯一任务ID（从负数避开与正常任务冲突）
         self._next_emergency_task_id: int = -10000
 
@@ -657,9 +737,10 @@ class RHCController:
         print(f"  规划窗口长度 H  : {self.horizon_length/3600:.1f} 小时 ({self.horizon_length:.0f} s)")
         print(f"  执行步长 Δ      : {self.execution_step/3600:.1f} 小时 ({self.execution_step:.0f} s)")
         print(f"  每步MOALNS迭代  : {self.moalns_iterations}")
-        print(f"  突发事件数量    : 固定地点 {self.num_emergency_events} 个")
+        print(f"  突发事件数量    : 固定地点 {self.num_emergency_events} 个，船转向 {self.num_ship_turn_events} 个")
         print(f"  事件响应模式    : 事件触发（Event-Triggered），监听线程实时检测")
-        print(f"  收益规则        : 阶段1(10min内)=20；阶段2(重规划,1h衰减20→5)；阶段3(兜底)=5")
+        print(f"  收益规则        : 固定地点阶段1(10min内)=20；阶段2(重规划,1h衰减20→5)；阶段3(兜底)=5")
+        print(f"                    船转向阶段1(10min内)=20；推迟到下一步=10（原TRACK链收益不变）")
         print("=" * 70)
 
         # ── 1. 初始化全局数据 ──────────────────────────────────
@@ -720,27 +801,60 @@ class RHCController:
                       f" ({ev.trigger_time:.1f}s) → {ev.target_name}")
             self.emergency_events = list(pending_events)
 
+        # ── 1c. 生成船突然转向事件 ──────────────────────────────
+        ship_turn_pending: List[ShipTurnEvent] = []
+        if self.num_ship_turn_events > 0:
+            ship_turn_pending = generate_ship_turn_events(
+                all_ships=self.all_ships,
+                seed=self.random_seed + 2222,
+                num_events=self.num_ship_turn_events,
+                t_start=0.0,
+                t_stop=86100.0,
+                start_id=1001,
+            )
+            print(f"\n[初始化] 船突然转向事件共 {len(ship_turn_pending)} 个"
+                  f"，均匀分布在 0s~86100s:")
+            for ev in ship_turn_pending:
+                rel_t = (ev.trigger_time - self.time_offset) / 3600
+                print(f"  转向事件#{ev.event_id:04d} +{rel_t:.2f}h"
+                      f" ({ev.trigger_time:.1f}s) → 船{ev.ship_id}")
+            self.ship_turn_events = list(ship_turn_pending)
+
         # ── 2. 滚动时域主循环（事件触发机制） ──────────────────
         # 在每步推进前同步检查是否有突发事件落入 [prev_t, t_current] 内
         t_current = self.time_offset
         t_end = self.time_offset + self.total_duration
         step_num = 0
 
-        # 事件队列（已按 trigger_time 升序）
-        event_queue: List[EmergencyEvent] = list(pending_events)
+        # 事件队列：合并固定地点突发事件 + 船转向事件，按 trigger_time 升序
+        # 使用 (trigger_time, event_type, event_obj) 三元组统一排序
+        #   event_type: "emergency" 或 "ship_turn"
+        combined_queue: List[Tuple[float, str, object]] = []
+        for ev in pending_events:
+            combined_queue.append((ev.trigger_time, "emergency", ev))
+        for ev in ship_turn_pending:
+            combined_queue.append((ev.trigger_time, "ship_turn", ev))
+        combined_queue.sort(key=lambda x: x[0])
 
         while t_current < t_end:
 
             # ── 2.0 事件触发检查（同步，无线程）─────────────────
             # 检查队列头部是否有事件触发时刻 ≤ 当前仿真时刻
-            while event_queue and event_queue[0].trigger_time <= t_current:
-                triggered_event = event_queue.pop(0)
+            while combined_queue and combined_queue[0][0] <= t_current:
+                trig_time, ev_type, triggered_event = combined_queue.pop(0)
                 step_num += 1
-                result = self._handle_emergency_event(
-                    triggered_event, t_current, t_end,
-                    emergency_windows, step_num, total_tasks, type_counts,
-                    event_queue
-                )
+                if ev_type == "emergency":
+                    result = self._handle_emergency_event(
+                        triggered_event, t_current, t_end,
+                        emergency_windows, step_num, total_tasks, type_counts,
+                        combined_queue
+                    )
+                else:  # "ship_turn"
+                    result = self._handle_ship_turn_event(
+                        triggered_event, t_current, t_end,
+                        step_num, total_tasks, type_counts,
+                        combined_queue,
+                    )
                 if result < 0:   # -1.0 表示挂起，回滚 step_num
                     step_num -= 1
                 else:
@@ -926,7 +1040,7 @@ class RHCController:
         if self.emergency_events:
             n_ok       = sum(1 for e in self.emergency_events if e.is_handled)
             n_replan   = sum(1 for e in self.emergency_events if e.replan_triggered)
-            print(f"\n  突发事件处理汇总 ({len(self.emergency_events)} 个固定地点，成功安排 {n_ok} 个，"
+            print(f"\n  固定地点突发事件汇总 ({len(self.emergency_events)} 个，成功安排 {n_ok} 个，"
                   f"其中触发完整重规划 {n_replan} 个):")
             for ev in self.emergency_events:
                 rel_trigger = (ev.trigger_time - self.time_offset) / 3600
@@ -941,6 +1055,28 @@ class RHCController:
                 else:
                     print(f"    事件#{ev.event_id:02d} {ev.target_name} "
                           f"触发+{rel_trigger:.2f}h → ✗ 30min 内无可用窗口，且重规划未能安排")
+
+        # 船转向事件汇总
+        if self.ship_turn_events:
+            n_turn_ok = sum(1 for e in self.ship_turn_events if e.is_handled)
+            n_deferred = sum(1 for e in self.ship_turn_events if getattr(e, '_deferred', False))
+            print(f"\n  船突然转向事件汇总 ({len(self.ship_turn_events)} 个，"
+                  f"成功安排突发 SEEK {n_turn_ok} 个，其中 {n_deferred} 个经推迟处理):")
+            print(f"  收益规则：10min内插入=20；推迟到下一步=10；最终失败=0")
+            for ev in self.ship_turn_events:
+                orig_trigger = getattr(ev, '_original_trigger', ev.trigger_time)
+                rel_trigger = (orig_trigger - self.time_offset) / 3600
+                deferred_tag = "（已推迟）" if getattr(ev, '_deferred', False) else ""
+                if ev.is_handled:
+                    rel_sched = (ev.scheduled_time - self.time_offset) / 3600
+                    delay_min = ev.response_delay / 60
+                    print(f"    转向事件#{ev.event_id:04d} 船{ev.ship_id} "
+                          f"触发+{rel_trigger:.2f}h{deferred_tag} → "
+                          f"SAT-{ev.scheduled_sat+1:02d} +{rel_sched:.3f}h "
+                          f"延迟={delay_min:.1f}min 收益={ev.actual_profit:.1f}")
+                else:
+                    print(f"    转向事件#{ev.event_id:04d} 船{ev.ship_id} "
+                          f"触发+{rel_trigger:.2f}h → ✗ 未找到可用窗口（任务未安排）")
 
         print("=" * 70)
 
@@ -1038,7 +1174,7 @@ class RHCController:
             # 将触发时刻推迟到下一步骤起点（由该步骤以阶段1重新尝试）
             event.trigger_time  = step_exec_end
             event.actual_profit = 20.0
-            event_queue.insert(0, event)
+            event_queue.insert(0, (step_exec_end, "emergency", event))
             print(f"  ★ 事件#{event.event_id} 将在 "
                   f"+{(step_exec_end-self.time_offset)/3600:.2f}h 步骤开始时处理")
             print(f"{'★' * 70}")
@@ -1299,6 +1435,253 @@ class RHCController:
         print(f"{'★' * 70}")
         return replan_exec_end
 
+    def _handle_ship_turn_event(
+        self,
+        event: ShipTurnEvent,
+        t_current: float,
+        t_end: float,
+        step_num: int,
+        total_tasks: int,
+        type_counts: Dict,
+        event_queue: List,
+    ) -> float:
+        """
+        处理船突然转向事件。
+
+        逻辑：
+          - 不重新计算轨迹，仍按原轨迹的可见时间窗调度
+          - 窗口无类型区别，在触发后 10min 内搜索该船的任意可用窗口
+
+          【阶段1】trigger_time + 10min 内快速插入：
+            找到空闲时隙 → 立即锁定，收益=20。
+
+          【推迟】10min 内无可用窗口：
+            将此 SEEK 任务推迟到下一个 RHC 步骤起点，以最高优先级（profit=10）
+            重新进入事件队列，由下一步正常 RHC 窗口插入流程处理。
+
+          插入成功后继续原有 TRACK 任务链（收益不变）。
+
+        返回：
+          t_current     ── 不推进时钟，继续正常 RHC 步骤
+          -1.0          ── 推迟标记（与 emergency 挂起对齐，回滚 step_num）
+        """
+        trigger_time = event.trigger_time
+        rel_t = (trigger_time - self.time_offset) / 3600
+
+        # 当前执行步骤终点
+        step_exec_end = min(t_current + self.execution_step, t_end)
+
+        print(f"\n{'◆' * 70}")
+        print(f"  ◆ 船突然转向事件！事件#{event.event_id}: 船{event.ship_id}")
+        print(f"  ◆ 触发时刻: +{rel_t:.3f}h ({trigger_time:.1f}s)")
+        print(f"  ◆ 说明：在触发后 10min 内搜索可用窗口插入 SEEK 任务")
+        print(f"  ◆ 阶段1成功=收益20；10min内无窗口则推迟到下一RHC步骤=收益10")
+        print(f"{'◆' * 70}")
+
+        SEEK_DURATION = 60.0   # 与正常 SEEK 时长一致
+
+        # ── 判断是否为推迟后重触发 ─────────────────────────────
+        is_deferred = getattr(event, '_deferred', False)
+
+        if is_deferred:
+            # 推迟后重触发：复用已保存的任务，搜索范围扩展到完整 horizon
+            turn_seek_task = event._deferred_task
+            turn_task_id   = turn_seek_task.task_id
+            search_end = min(trigger_time + self.horizon_length, t_end)
+            turn_seek_task.profit          = 10.0
+            turn_seek_task.earliest_start  = trigger_time
+            turn_seek_task.latest_start    = search_end - SEEK_DURATION
+            print(f"  ◆ [推迟后处理] 搜索范围扩展至完整 horizon "
+                  f"[{trigger_time:.0f}s, {search_end:.0f}s]，目标收益=10")
+        else:
+            # 首次触发：仅搜索 trigger + 10min，尝试收益=20 的快速插入
+            search_end = min(trigger_time + 600.0, t_end)
+            # 构建突发 SEEK 任务（关联到目标船，负 task_id）
+            turn_task_id = self._next_emergency_task_id
+            self._next_emergency_task_id -= 1
+
+            # 找到对应的船对象
+            target_ship = next(
+                (s for s in self.all_ships if s.ship_id == event.ship_id), None)
+            if target_ship is None:
+                print(f"  ◆ [错误] 找不到船ID={event.ship_id}，跳过")
+                event.is_handled = False
+                return t_current
+
+            turn_seek_task = Task(
+                task_id=turn_task_id,
+                freq=0,
+                ship=target_ship,
+                duration=SEEK_DURATION,
+                min_interval=0.0,
+                task_type=TaskType.SEEK,
+                dependency_list=[],
+            )
+            turn_seek_task.profit_scale    = 1.0
+            turn_seek_task.profit          = 20.0
+            turn_seek_task.earliest_start  = trigger_time
+            turn_seek_task.latest_start    = search_end - SEEK_DURATION
+
+        phase1_end = search_end   # 统一变量名，供后续逻辑引用
+
+        # ── 搜索可用窗口 ────────────────────────────────────────
+        if is_deferred:
+            print(f"  ◆ [推迟搜索] [{trigger_time:.0f}s, {search_end:.0f}s]...")
+        else:
+            print(f"  ◆ [阶段1] 搜索 [{trigger_time:.0f}s, {phase1_end:.0f}s]"
+                  f"（触发后 {(phase1_end-trigger_time)/60:.0f}min）...")
+
+        best_start  = float("inf")
+        best_sat_id = -1
+        best_window = None
+
+        for g_sat in self.global_satellites:
+            # 不过滤 win_type，搜索该船的所有窗口
+            cand_wins = [w for w in g_sat.windows
+                         if w.ship_id == event.ship_id
+                         and w.end_time > trigger_time
+                         and w.start_time < phase1_end]
+            for w in cand_wins:
+                for free_s, free_e in w.get_free_intervals(trigger_time, phase1_end):
+                    if free_e - free_s < SEEK_DURATION:
+                        continue
+                    cand_start = max(free_s, trigger_time)
+                    if cand_start + SEEK_DURATION > free_e or cand_start > phase1_end - SEEK_DURATION:
+                        continue
+                    # C5：确认卫星无时间重叠
+                    if not ConstraintChecker.check_c5_no_overlap(
+                            g_sat, cand_start, cand_start + SEEK_DURATION):
+                        continue
+                    # C2：能耗检查
+                    if not ConstraintChecker.check_c2_orbit_energy(
+                            g_sat, turn_seek_task, cand_start):
+                        continue
+                    if cand_start < best_start:
+                        best_start  = cand_start
+                        best_sat_id = g_sat.sat_id
+                        best_window = w
+
+        # ── 插入成功：收益根据是否推迟决定 ──────────────────────
+        if best_sat_id != -1:
+            SEEK_PROFIT = 10.0 if is_deferred else 20.0
+            end_time = best_start + SEEK_DURATION
+            turn_seek_task.profit = SEEK_PROFIT
+            st = ScheduledTask(
+                demand_task=turn_seek_task,
+                satellite_id=best_sat_id,
+                start_time=best_start,
+                end_time=end_time,
+            )
+            st.profit = SEEK_PROFIT
+
+            g_sat = self.global_satellites[best_sat_id]
+            # 标记窗口占用（找匹配窗口，无 win_type 过滤）
+            for w in g_sat.windows:
+                if (w.ship_id == event.ship_id
+                        and w.start_time <= best_start
+                        and w.end_time >= end_time):
+                    if w.is_available(best_start, end_time):
+                        w.occupy(best_start, end_time)
+                    break
+            g_sat.add_scheduled_task(st)
+            self.committed_solution.add_task(best_sat_id, st)
+            self.committed_task_ids.add(st.task_id)
+            self.successor_map[turn_task_id] = []
+
+            orig_trigger = getattr(event, '_original_trigger', trigger_time)
+            delay = best_start - orig_trigger
+            event.seek_task_id   = turn_task_id
+            event.scheduled_time = best_start
+            event.scheduled_sat  = best_sat_id
+            event.response_delay = delay
+            event.actual_profit  = SEEK_PROFIT
+            event.is_handled     = True
+
+            rel_sched = (best_start - self.time_offset) / 3600
+            stage_tag = "推迟后成功" if is_deferred else "阶段1成功"
+            print(f"  ◆ [{stage_tag}] SAT-{best_sat_id+1:02d} "
+                  f"[{best_start:.0f}s, {end_time:.0f}s] "
+                  f"+{rel_sched:.3f}h  延迟={delay/60:.1f}min  收益={SEEK_PROFIT:.1f}")
+            print(f"  ◆ 原 TRACK 任务链不受影响，依赖关系保持不变")
+
+            from Main import compute_objective
+            full_obj, raw_p, bonus = compute_objective(
+                self.committed_solution, self.all_ships, self.global_satellites)
+            print(f"  ◆ 累计锁定任务: {len(self.committed_task_ids)}/{total_tasks}")
+            print(f"  ◆ 累计收益: {self.committed_solution.total_profit:.2f}  "
+                  f"含奖励: {full_obj:.2f}")
+
+            self.step_stats.append({
+                "step": step_num,
+                "step_type": f"ship_turn#{event.event_id}({stage_tag},收益{SEEK_PROFIT:.0f})",
+                "horizon_start": trigger_time,
+                "horizon_end": phase1_end,
+                "execution_end": t_current,
+                "eligible_tasks": 1,
+                "new_scheduled": 1,
+                "newly_committed": 1,
+                "total_committed": len(self.committed_task_ids),
+                "total_profit": self.committed_solution.total_profit,
+            })
+            print(f"{'◆' * 70}")
+            return t_current   # 时钟不推进，继续正常 RHC 步骤
+
+        # ── 失败分支 ────────────────────────────────────────────
+        if is_deferred:
+            # 已经是推迟后再次搜索，整个 horizon 内仍无窗口 → 最终失败
+            print(f"  ◆ [推迟后仍失败] 完整 horizon 内仍无可用窗口，任务最终未安排")
+            event.is_handled = False
+            self.step_stats.append({
+                "step": step_num,
+                "step_type": f"ship_turn#{event.event_id}(推迟后失败)",
+                "horizon_start": trigger_time,
+                "horizon_end": phase1_end,
+                "execution_end": t_current,
+                "eligible_tasks": 0,
+                "new_scheduled": 0,
+                "newly_committed": 0,
+                "total_committed": len(self.committed_task_ids),
+                "total_profit": self.committed_solution.total_profit,
+            })
+            print(f"{'◆' * 70}")
+            return t_current
+
+        # 首次触发阶段1失败：推迟到下一个 RHC 步骤
+        print(f"  ◆ [阶段1失败] 触发后 10min 内未找到可用窗口")
+        print(f"  ◆ [推迟] 将 SEEK 任务推迟到下一 RHC 步骤起点"
+              f"（+{(step_exec_end-self.time_offset)/3600:.2f}h），收益降为=10")
+        print(f"  ◆ 下一步骤将在完整 horizon 内以最高优先级将其纳入 RHC 规划")
+
+        # 保存原始触发时刻以便计算总延迟
+        if not hasattr(event, '_original_trigger'):
+            event._original_trigger = trigger_time
+        # 修改触发时刻为下一步骤起点，收益降为10，重新入队
+        event.trigger_time  = step_exec_end
+        event.actual_profit = 10.0
+        event._deferred     = True
+        turn_seek_task.profit = 10.0
+        event.seek_task_id    = turn_task_id   # 提前绑定，下次处理复用
+        event._deferred_task  = turn_seek_task  # 保存任务本体
+        event_queue.insert(0, (step_exec_end, "ship_turn", event))
+
+        print(f"  ◆ 事件#{event.event_id} 将在 "
+              f"+{(step_exec_end-self.time_offset)/3600:.2f}h 步骤起点时以收益=10 处理")
+
+        self.step_stats.append({
+            "step": step_num,
+            "step_type": f"ship_turn#{event.event_id}(阶段1失败推迟,收益10)",
+            "horizon_start": trigger_time,
+            "horizon_end": phase1_end,
+            "execution_end": t_current,
+            "eligible_tasks": 0,
+            "new_scheduled": 0,
+            "newly_committed": 0,
+            "total_committed": len(self.committed_task_ids),
+            "total_profit": self.committed_solution.total_profit,
+        })
+        print(f"{'◆' * 70}")
+        return -1.0   # 推迟标记，与 emergency 挂起对齐，外层回滚 step_num
+
     def _try_insert_fixed_location(
         self,
         event: EmergencyEvent,
@@ -1553,7 +1936,8 @@ def run_rhc():
         output_dir=r"D:\desktop\毕设\pythonProject\Sea\results_rhc",
         # ── 事件驱动参数 ──────────────────────────────
         emergency_windows_file=r"D:\desktop\data\fixed_access_windows.txt",
-        num_emergency_events=10,   # 随机触发的突发事件数量
+        num_emergency_events=10,   # 固定地点突发事件数量
+        num_ship_turn_events=10,   # 船突然转向事件数量
     )
 
     # 运行 RHC
