@@ -21,11 +21,10 @@ import numpy as np
 # 参数
 # ──────────────────────────────────────────────────────────────────────────────
 INPUT_CSV  = r"D:\desktop\data\全球\100艘船的航迹\ShipTraj.csv"
-OUTPUT_CSV = r"D:\desktop\data\全球\100艘船的航迹\ShipTraj_场景3.csv"
+OUTPUT_CSV = r"D:\desktop\data\全球\100艘船的航迹\ShipTraj_7.csv"
 
 TURN_TIME  = 43200   # 转向发生的时刻（秒），12h
 STEP       = 300     # 时间步长（秒）
-SEED       = 42      # 随机种子，保证可复现
 
 # ──────────────────────────────────────────────────────────────────────────────
 # 地理辅助函数（基于 WGS-84 球面近似）
@@ -76,7 +75,6 @@ def move_point(lon: float, lat: float, bearing_deg_val: float, dist_m: float):
 # 主流程
 # ──────────────────────────────────────────────────────────────────────────────
 def main() -> None:
-    random.seed(SEED)
 
     # ── 读取原始数据 ──
     print(f"[INFO] 读取 {INPUT_CSV} ...")
@@ -137,8 +135,10 @@ def main() -> None:
         orig_bearing = bearing_deg(lon_prev, lat_prev, lon_cur, lat_cur)
         orig_speed   = speed_ms(lon_prev, lat_prev, lon_cur, lat_cur, STEP)
 
-        # 全部调转 180°（完全掉头）
-        new_bearing = (orig_bearing + 180) % 360
+        # 每艘船随机调转 90~180°，每次运行不同
+        delta = random.uniform(90, 180)
+        direction = random.choice([-1, 1])  # -1=左转, +1=右转
+        new_bearing = (orig_bearing + direction * delta) % 360
 
         # 每步移动距离（保持速度不变）
         dist_per_step = orig_speed * STEP
