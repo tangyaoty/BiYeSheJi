@@ -21,7 +21,7 @@ import numpy as np
 # 参数
 # ──────────────────────────────────────────────────────────────────────────────
 INPUT_CSV  = r"D:\desktop\data\全球\100艘船的航迹\ShipTraj.csv"
-OUTPUT_CSV = r"D:\desktop\data\全球\100艘船的航迹\ShipTraj_7.csv"
+OUTPUT_CSV = r"D:\desktop\data\全球\100艘船的航迹\ShipTraj_8.csv"
 
 TURN_TIME  = 43200   # 转向发生的时刻（秒），12h
 STEP       = 300     # 时间步长（秒）
