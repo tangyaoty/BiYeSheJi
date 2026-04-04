@@ -789,12 +789,12 @@ class RHCController:
                 seed=self.random_seed + 1111,
                 num_events=self.num_emergency_events,
                 t_start=0.0,
-                t_stop=86100.0,
+                t_stop=21600.0,
                 start_id=1,
             )
 
             print(f"[初始化] 固定地点突发事件共 {len(pending_events)} 个"
-                  f"，均匀分布在 0s~86100s:")
+                  f"，均匀分布在 0s~21600s:")
             for ev in pending_events:
                 rel_t = (ev.trigger_time - self.time_offset) / 3600
                 print(f"  事件#{ev.event_id:02d} +{rel_t:.2f}h"
@@ -809,11 +809,11 @@ class RHCController:
                 seed=self.random_seed + 2222,
                 num_events=self.num_ship_turn_events,
                 t_start=0.0,
-                t_stop=86100.0,
+                t_stop=21600.0,
                 start_id=1001,
             )
             print(f"\n[初始化] 船突然转向事件共 {len(ship_turn_pending)} 个"
-                  f"，均匀分布在 0s~86100s:")
+                  f"，均匀分布在 0s~21600s:")
             for ev in ship_turn_pending:
                 rel_t = (ev.trigger_time - self.time_offset) / 3600
                 print(f"  转向事件#{ev.event_id:04d} +{rel_t:.2f}h"
@@ -1925,7 +1925,7 @@ def run_rhc():
     # 因此规划区间为 [0, 86400)，时长仍为 86400s（24h）
     controller = RHCController(
         time_offset=0.0,           # 窗口数据起始时间偏移（秒）
-        total_duration=86400.0,    # 规划总时长 24小时
+        total_duration=21600.0,    # 规划总时长 6小时
         horizon_length=10800.0,    # 规划窗口 3小时
         execution_step=3600.0,     # 执行步长 1小时
         moalns_iterations=2000,    # 每步MOALNS迭代数

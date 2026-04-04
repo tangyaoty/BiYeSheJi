@@ -17,7 +17,7 @@ class DestroyHeu(ABC):
                 successor_map: Dict[int, List[int]], rng: random.Random) -> List[int]:
         """返回要删除的任务ID列表"""
         pass
-
+#随机
 class RandomDestroy(DestroyHeu):
     def __init__(self):
         super().__init__(0)
@@ -64,6 +64,7 @@ class RandomDestroy(DestroyHeu):
     后继映射：successor_map: Dict[int, List[int]]
     这个是由于我的任务具有这个特点，所以需要构建的东西
 '''
+#收益
 class ProfitDestroy(DestroyHeu):
     def __init__(self):
         super().__init__(1)
