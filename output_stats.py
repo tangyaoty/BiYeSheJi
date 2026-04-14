@@ -114,22 +114,6 @@ def print_stats(
             global_type_count[t] += s["type_count"][t]
         global_total_tasks += len(s["tasks"])
 
-    # ── 逐颗卫星详细输出 ──
-    for sat, s in all_stats:
-        print(f"\n┌─ 卫星 {sat.sat_id:>2d} "
-              f"（共调度 {len(s['tasks'])} 个任务）")
-        print(f"│  执行时间占比 : {s['total_busy_time']:>9.1f} s / "
-              f"{plan_duration:.0f} s  =  {s['time_ratio'] * 100:>6.2f}%")
-        print(f"│  能量使用占比 : {s['energy_used'] / 1e6:>9.3f} MJ / "
-              f"{s['energy_capacity'] / 1e6:.3f} MJ  =  {s['energy_ratio'] * 100:>6.2f}%")
-        print(f"│  各类任务完成情况：")
-        for t in TaskType:
-            cnt = s["type_count"][t]
-            pct = s["type_ratio"][t] * 100
-            bar_len = int(pct / 5)          # 每格 5%，最多 20 格
-            bar = "█" * bar_len + "░" * (20 - bar_len)
-            print(f"│    {t.value:<8s}: {cnt:>4d} 个  [{bar}] {pct:>6.2f}%")
-        print(f"└{'─' * 60}")
 
     # ── 全局汇总 ──
     g_time_ratio = global_busy / (plan_duration * len(satellites)) if satellites else 0

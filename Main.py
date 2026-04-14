@@ -7,7 +7,11 @@ from Model import (
     ScheduledTask, Solution, ConstraintChecker
 )
 from 算子 import (DestroyHeu, RandomDestroy, ProfitDestroy, TimeWindowDestroy, ShipClusterDestroy,
-                   RepairHeu, GreedyProfitRepair, RegretRepair)
+                   LoadBalanceDestroy, IntervalDestroy, TailDestroy,
+                   OrbitPressureDestroy, BoundaryDestroy, ConflictNeighborhoodDestroy,
+                   RepairHeu, GreedyProfitRepair, RegretRepair,
+                   EarliestCompletionRepair, LoadAwareRepair,
+                   BonusAwareRepair, ExecutionFirstRepair)
 import math
 from typing import List, Dict, Tuple, Optional
 
@@ -439,7 +443,15 @@ class MOALNSOptimizer:
                  plan_duration: float = 86100,
                  archive_max_size: int = 100,
                  random_seed: int = 42,
-                 frozen_tasks: List[ScheduledTask] = None):
+                 frozen_tasks: List[ScheduledTask] = None,
+                 destroy_cls=None,
+                 repair_cls=None):
+        """
+        destroy_cls: 若不为 None，则使用指定的单个破坏算子类（class），
+                     并将其与指定的 repair_cls 单独配对（用于算子性能测试）。
+                     若为 None，则使用完整算子池（正常模式）。
+        repair_cls:  同上，修复算子类。
+        """
         self.satellites = satellites
         self.successor_map = successor_map
         self.all_ships = all_ships
@@ -449,16 +461,31 @@ class MOALNSOptimizer:
         self.frozen_tasks: List[ScheduledTask] = frozen_tasks or []
 
         # 初始化算子池
-        self.destroy_ops = [
-            RandomDestroy(),
-            ProfitDestroy(),
-            TimeWindowDestroy(),
-            ShipClusterDestroy(),
-        ]
-        self.repair_ops = [
-            GreedyProfitRepair(self.satellites, plan_duration=self.plan_duration),
-            RegretRepair(self.satellites, plan_duration=self.plan_duration),
-        ]
+        if destroy_cls is not None and repair_cls is not None:
+            # 单算子测试模式：仅使用指定的一对算子
+            self.destroy_ops = [destroy_cls()]
+            self.repair_ops  = [repair_cls(self.satellites, plan_duration=self.plan_duration)]
+        else:
+            self.destroy_ops = [
+                RandomDestroy(),
+                ProfitDestroy(),
+                TimeWindowDestroy(),
+                ShipClusterDestroy(),
+                LoadBalanceDestroy(),
+                IntervalDestroy(),
+                TailDestroy(),
+                OrbitPressureDestroy(),
+                BoundaryDestroy(),
+                ConflictNeighborhoodDestroy(),
+            ]
+            self.repair_ops = [
+                GreedyProfitRepair(self.satellites, plan_duration=self.plan_duration),
+                RegretRepair(self.satellites, plan_duration=self.plan_duration),
+                EarliestCompletionRepair(self.satellites, plan_duration=self.plan_duration),
+                LoadAwareRepair(self.satellites, plan_duration=self.plan_duration),
+                BonusAwareRepair(self.satellites, plan_duration=self.plan_duration),
+                ExecutionFirstRepair(self.satellites, plan_duration=self.plan_duration),
+            ]
 
         # 算子权重和分数
         self.destroy_weights = [1.0] * len(self.destroy_ops)
@@ -469,6 +496,14 @@ class MOALNSOptimizer:
 
         # 温度参数（SA 接受准则，用于互不支配时的随机接受）
         self.temperature = 1.0
+
+        # 全局算子统计（跨所有段累计，供结束后汇报）
+        self._global_destroy_calls  = [0]   * len(self.destroy_ops)
+        self._global_destroy_scores = [0.0] * len(self.destroy_ops)
+        self._global_repair_calls   = [0]   * len(self.repair_ops)
+        self._global_repair_scores  = [0.0] * len(self.repair_ops)
+        # 权重历史：每段结束后记录一次 {iter: int, d_weights: list, r_weights: list}
+        self._weight_history: List[Dict] = []
 
     def _select_operator(self, weights: List[float]) -> int:
         """轮盘赌选择算子索引"""
@@ -596,6 +631,8 @@ class MOALNSOptimizer:
                 ri = self._select_operator(self.repair_weights)
                 seg_destroy_counts[di] += 1
                 seg_repair_counts[ri]  += 1
+                self._global_destroy_calls[di] += 1
+                self._global_repair_calls[ri]  += 1
 
                 # ─ 3. 破坏 ───────────────────────────────────
                 remove_count = self.rng.randint(min_remove, max_remove)
@@ -693,6 +730,8 @@ class MOALNSOptimizer:
                 if reward > 0:
                     seg_destroy_scores[di] += reward
                     seg_repair_scores[ri]  += reward
+                    self._global_destroy_scores[di] += reward
+                    self._global_repair_scores[ri]  += reward
 
                 # ─ 8. 降温 ────────────────────────────────────
                 temperature *= cooling_rate
@@ -721,6 +760,13 @@ class MOALNSOptimizer:
                 avg = seg_repair_scores[i] / seg_repair_counts[i] if seg_repair_counts[i] > 0 else 0.0
                 self.repair_weights[i] = max(0.01,
                     weight_decay * self.repair_weights[i] + (1 - weight_decay) * avg)
+
+            # ── 记录权重历史 ─────────────────────────────────────
+            self._weight_history.append({
+                "iter": total_iter,
+                "d_weights": list(self.destroy_weights),
+                "r_weights": list(self.repair_weights),
+            })
 
             # ── 动态段长调整 ────────────────────────────────────
             progress = total_iter / max_iterations
@@ -786,12 +832,40 @@ class MOALNSOptimizer:
         print(f"  (对应收益: {-best_std_entry[1][0]:.2f})")
         print("=" * 70)
 
+        # ── 算子得分汇报 ─────────────────────────────────────
+        print("\n" + "─" * 70)
+        print("  算子打分汇报")
+        print("─" * 70)
+        print(f"  {'算子':<28} {'调用次数':>8} {'总得分':>10} {'平均得分':>10} {'最终权重':>10}")
+        print(f"  {'─'*28} {'─'*8} {'─'*10} {'─'*10} {'─'*10}")
+        for i, op in enumerate(self.destroy_ops):
+            calls  = self._global_destroy_calls[i]
+            total_s = self._global_destroy_scores[i]
+            avg_s  = total_s / calls if calls > 0 else 0.0
+            print(f"  [破坏] {type(op).__name__:<22} {calls:>8d} {total_s:>10.2f} {avg_s:>10.4f} {self.destroy_weights[i]:>10.4f}")
+        for i, op in enumerate(self.repair_ops):
+            calls  = self._global_repair_calls[i]
+            total_s = self._global_repair_scores[i]
+            avg_s  = total_s / calls if calls > 0 else 0.0
+            print(f"  [修复] {type(op).__name__:<22} {calls:>8d} {total_s:>10.2f} {avg_s:>10.4f} {self.repair_weights[i]:>10.4f}")
+        print("─" * 70)
+
         history = {
             "iter": history_iter,
             "obj1": history_obj1,          # 最优收益变化
             "obj2": history_obj2,          # 最优收益解对应标准差变化
             "archive_size": history_archive_size,
             "pareto_front": [(e[1][0], e[1][1]) for e in self.archive.entries],
+            # 算子统计
+            "destroy_names":  [type(op).__name__ for op in self.destroy_ops],
+            "repair_names":   [type(op).__name__ for op in self.repair_ops],
+            "destroy_calls":  list(self._global_destroy_calls),
+            "destroy_scores": list(self._global_destroy_scores),
+            "repair_calls":   list(self._global_repair_calls),
+            "repair_scores":  list(self._global_repair_scores),
+            "destroy_final_weights": list(self.destroy_weights),
+            "repair_final_weights":  list(self.repair_weights),
+            "weight_history": self._weight_history,   # 每段权重快照
         }
         return self.archive, history
 

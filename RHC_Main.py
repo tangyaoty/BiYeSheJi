@@ -51,7 +51,11 @@ from Model import (
 )
 from 算子 import (
     DestroyHeu, RandomDestroy, ProfitDestroy, TimeWindowDestroy, ShipClusterDestroy,
-    RepairHeu, GreedyProfitRepair, RegretRepair
+    LoadBalanceDestroy, IntervalDestroy, TailDestroy,
+    OrbitPressureDestroy, BoundaryDestroy, ConflictNeighborhoodDestroy,
+    RepairHeu, GreedyProfitRepair, RegretRepair,
+    EarliestCompletionRepair, LoadAwareRepair,
+    BonusAwareRepair, ExecutionFirstRepair,
 )
 from 船和任务 import generate_ships_and_tasks
 from 卫星和窗口 import generate_satellites
@@ -691,6 +695,8 @@ class RHCController:
         emergency_windows_file: str = r"D:\desktop\data\fixed_access_windows.txt",
         num_emergency_events: int = 10,
         num_ship_turn_events: int = 10,
+        destroy_cls=None,
+        repair_cls=None,
     ):
         self.time_offset = time_offset        # 规划起始时间（与窗口数据的时间基准对齐）
         self.total_duration = total_duration
@@ -702,6 +708,9 @@ class RHCController:
         self.csv_path = csv_path
         self.random_seed = random_seed
         self.output_dir = output_dir
+        # 算子测试模式：若不为 None 则仅使用该一对算子
+        self.destroy_cls = destroy_cls
+        self.repair_cls  = repair_cls
 
         # 事件驱动重规划参数
         self.emergency_windows_file = emergency_windows_file
@@ -726,6 +735,18 @@ class RHCController:
         self.ship_turn_events: List[ShipTurnEvent] = []
         # 用于分配唯一任务ID（从负数避开与正常任务冲突）
         self._next_emergency_task_id: int = -10000
+
+        # 全局算子统计（跨所有 RHC 步骤累计）
+        # 名称列表在第一次 MOALNS 后初始化
+        self._op_destroy_names: List[str] = []
+        self._op_repair_names:  List[str] = []
+        self._op_destroy_calls:  List[int]   = []
+        self._op_destroy_scores: List[float] = []
+        self._op_repair_calls:   List[int]   = []
+        self._op_repair_scores:  List[float] = []
+        # 权重历史：每段 {iter_global, d_weights, r_weights}
+        self._weight_history_global: List[Dict] = []
+        self._weight_history_iter_offset: int = 0   # 各步迭代偏移量
 
     def run(self) -> Solution:
         """执行 RHC 滚动时域调度，返回全局最终解（committed_solution）。"""
@@ -952,6 +973,8 @@ class RHCController:
                     archive_max_size=50,
                     random_seed=self.random_seed + step_num,
                     frozen_tasks=frozen_tasks_in_horizon,
+                    destroy_cls=self.destroy_cls,
+                    repair_cls=self.repair_cls,
                 )
                 archive, history = optimizer.run(
                     initial_sol=horizon_sol,
@@ -966,6 +989,9 @@ class RHCController:
                     max_restarts=3,
                     archive_refresh_interval=30,
                 )
+
+                # 将本步算子统计并入全局容器
+                self._merge_operator_stats(history, tag="normal")
 
                 # 取收益最大的解
                 best_sol, best_objs = archive.best_by_obj1()
@@ -1079,6 +1105,28 @@ class RHCController:
                           f"触发+{rel_trigger:.2f}h → ✗ 未找到可用窗口（任务未安排）")
 
         print("=" * 70)
+
+        # ── 全局算子汇报 ────────────────────────────────────
+        if self._op_destroy_names:
+            print("\n" + "─" * 75)
+            print("  全局算子打分汇报（所有 RHC 步骤累计）")
+            print("─" * 75)
+            print(f"  {'算子名称':<28} {'调用次数':>8} {'总得分':>10} {'平均得分':>10} {'最终权重':>10}")
+            print(f"  {'─'*28} {'─'*8} {'─'*10} {'─'*10} {'─'*10}")
+            for i, name in enumerate(self._op_destroy_names):
+                calls  = self._op_destroy_calls[i]
+                total_s = self._op_destroy_scores[i]
+                avg_s  = total_s / calls if calls > 0 else 0.0
+                # 最终权重取最后一次历史记录
+                final_dw = self._weight_history_global[-1]["d_weights"][i] if self._weight_history_global else 0.0
+                print(f"  [破坏] {name:<22} {calls:>8d} {total_s:>10.2f} {avg_s:>10.4f} {final_dw:>10.4f}")
+            for i, name in enumerate(self._op_repair_names):
+                calls  = self._op_repair_calls[i]
+                total_s = self._op_repair_scores[i]
+                avg_s  = total_s / calls if calls > 0 else 0.0
+                final_rw = self._weight_history_global[-1]["r_weights"][i] if self._weight_history_global else 0.0
+                print(f"  [修复] {name:<22} {calls:>8d} {total_s:>10.2f} {avg_s:>10.4f} {final_rw:>10.4f}")
+            print("─" * 75)
 
         return self.committed_solution
 
@@ -1318,8 +1366,10 @@ class RHCController:
                     archive_max_size=30,
                     random_seed=self.random_seed + step_num + 9999,
                     frozen_tasks=frozen,
+                    destroy_cls=self.destroy_cls,
+                    repair_cls=self.repair_cls,
                 )
-                replan_archive, _ = replan_optimizer.run(
+                replan_archive, replan_history = replan_optimizer.run(
                     initial_sol=replan_init_sol,
                     max_iterations=max(500, self.moalns_iterations // 3),
                     initial_segment_size=20,
@@ -1332,6 +1382,8 @@ class RHCController:
                     max_restarts=2,
                     archive_refresh_interval=20,
                 )
+                # 将重规划算子统计并入全局容器
+                self._merge_operator_stats(replan_history, tag="replan")
                 best_replan_sol, best_obj = replan_archive.best_by_obj1()
                 print(f"  重规划 MOALNS 完成，收益: {-best_obj[0]:.2f}")
                 replan_init_sol = best_replan_sol
@@ -1754,6 +1806,45 @@ class RHCController:
         self.committed_task_ids.add(st.task_id)
         return st
 
+    def _merge_operator_stats(self, history: Dict, tag: str = ""):
+        """
+        将单步 MOALNS 返回的 history 中算子统计并入全局容器。
+        同时保存该步的权重历史，迭代编号加上全局偏移以平滑连接。
+        """
+        if "destroy_names" not in history:
+            return
+
+        d_names = history["destroy_names"]
+        r_names = history["repair_names"]
+
+        # 第一次调用时初始化容器
+        if not self._op_destroy_names:
+            self._op_destroy_names  = d_names
+            self._op_repair_names   = r_names
+            self._op_destroy_calls  = [0] * len(d_names)
+            self._op_destroy_scores = [0.0] * len(d_names)
+            self._op_repair_calls   = [0] * len(r_names)
+            self._op_repair_scores  = [0.0] * len(r_names)
+
+        for i in range(len(d_names)):
+            self._op_destroy_calls[i]  += history["destroy_calls"][i]
+            self._op_destroy_scores[i] += history["destroy_scores"][i]
+        for i in range(len(r_names)):
+            self._op_repair_calls[i]  += history["repair_calls"][i]
+            self._op_repair_scores[i] += history["repair_scores"][i]
+
+        # 平移权重历史的迭代编号，并写入全局列表
+        for entry in history.get("weight_history", []):
+            self._weight_history_global.append({
+                "iter": entry["iter"] + self._weight_history_iter_offset,
+                "d_weights": entry["d_weights"],
+                "r_weights": entry["r_weights"],
+                "tag": tag,
+            })
+        # 更新偏移量：加上本步总迭代数
+        if history.get("iter"):
+            self._weight_history_iter_offset += history["iter"][-1]
+
     def print_step_summary(self):
         """打印每一步的汇总表"""
         print("\n" + "=" * 95)
@@ -1792,29 +1883,11 @@ class RHCController:
             writer.writerows(self.step_stats)
         print(f"步骤统计已保存至: {csv_path}")
 
-        # 尝试生成可视化
-        try:
-            from visualization import visualize_solution
-            from output_stats import report_all
-            print("\n生成最终调度甘特图...")
-            visualize_solution(
-                solution=self.committed_solution,
-                satellites=self.global_satellites,
-                plan_duration=self.total_duration,
-                output_dir=self.output_dir,
-            )
-            print("生成统计报告...")
-            report_all(
-                solution=self.committed_solution,
-                satellites=self.global_satellites,
-                plan_duration=self.total_duration,
-                output_dir=self.output_dir,
-            )
-        except ImportError as e:
-            print(f"可视化模块导入失败: {e}")
-
         # 绘制 RHC 进度曲线
         self._plot_rhc_progress()
+
+        # 绘制算子权重演化曲线
+        self._plot_operator_weights()
 
     def _plot_rhc_progress(self):
         """绘制 RHC 各步累计收益和覆盖率变化曲线"""
@@ -1848,6 +1921,94 @@ class RHCController:
             plt.close(fig)
         except ImportError:
             print("matplotlib 不可用，跳过绘图。")
+
+    def _plot_operator_weights(self):
+        """绘制算子权重随迭代次数的演化曲线，并输出平均得分柱状图"""
+        if not self._weight_history_global or not self._op_destroy_names:
+            return
+        try:
+            import matplotlib
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+            import numpy as np
+
+            iters    = [e["iter"] for e in self._weight_history_global]
+            d_names  = self._op_destroy_names
+            r_names  = self._op_repair_names
+            n_d      = len(d_names)
+            n_r      = len(r_names)
+
+            # ── 图1：算子权重演化曲线 ────────────────────────────────────
+            fig1, (ax_d, ax_r) = plt.subplots(2, 1, figsize=(14, 8), sharex=True)
+            d_colors = plt.cm.tab10(np.linspace(0, 0.4, n_d))
+            r_colors = plt.cm.tab10(np.linspace(0.5, 0.9, n_r))
+
+            for i, name in enumerate(d_names):
+                yw = [e["d_weights"][i] for e in self._weight_history_global]
+                ax_d.plot(iters, yw, "-", color=d_colors[i], linewidth=1.8,
+                          label=name)
+            ax_d.set_ylabel("破坏算子权重", fontsize=11)
+            ax_d.set_title("ALNS 算子选择概率演化（权重随迭代变化）", fontsize=13)
+            ax_d.legend(fontsize=9, loc="upper right")
+            ax_d.grid(True, linestyle="--", alpha=0.4)
+
+            for i, name in enumerate(r_names):
+                yw = [e["r_weights"][i] for e in self._weight_history_global]
+                ax_r.plot(iters, yw, "-", color=r_colors[i], linewidth=1.8,
+                          label=name)
+            ax_r.set_ylabel("修复算子权重", fontsize=11)
+            ax_r.set_xlabel("全局迭代次数", fontsize=11)
+            ax_r.legend(fontsize=9, loc="upper right")
+            ax_r.grid(True, linestyle="--", alpha=0.4)
+
+            plt.tight_layout()
+            path1 = os.path.join(self.output_dir, "operator_weight_evolution.png")
+            fig1.savefig(path1, dpi=150)
+            print(f"算子权重演化曲线已保存至: {path1}")
+            plt.close(fig1)
+
+            # ── 图2：平均得分柱状图 ──────────────────────────────────────
+            fig2, (ax_db, ax_rb) = plt.subplots(1, 2, figsize=(12, 5))
+
+            d_avg = [
+                self._op_destroy_scores[i] / self._op_destroy_calls[i]
+                if self._op_destroy_calls[i] > 0 else 0.0
+                for i in range(n_d)
+            ]
+            bars_d = ax_db.bar(d_names, d_avg,
+                               color=[matplotlib.colors.to_hex(c) for c in d_colors])
+            for bar, val in zip(bars_d, d_avg):
+                ax_db.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + 0.0005,
+                           f"{val:.3f}", ha="center", va="bottom", fontsize=9)
+            ax_db.set_title("破坏算子平均得分", fontsize=12)
+            ax_db.set_ylabel("平均得分（总得分 / 调用次数）", fontsize=10)
+            ax_db.tick_params(axis="x", rotation=15)
+            ax_db.grid(True, axis="y", linestyle="--", alpha=0.4)
+
+            r_avg = [
+                self._op_repair_scores[i] / self._op_repair_calls[i]
+                if self._op_repair_calls[i] > 0 else 0.0
+                for i in range(n_r)
+            ]
+            bars_r = ax_rb.bar(r_names, r_avg,
+                               color=[matplotlib.colors.to_hex(c) for c in r_colors])
+            for bar, val in zip(bars_r, r_avg):
+                ax_rb.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + 0.0005,
+                           f"{val:.3f}", ha="center", va="bottom", fontsize=9)
+            ax_rb.set_title("修复算子平均得分", fontsize=12)
+            ax_rb.set_ylabel("平均得分（总得分 / 调用次数）", fontsize=10)
+            ax_rb.tick_params(axis="x", rotation=15)
+            ax_rb.grid(True, axis="y", linestyle="--", alpha=0.4)
+
+            plt.suptitle("ALNS 算子平均得分比较", fontsize=13, y=1.01)
+            plt.tight_layout()
+            path2 = os.path.join(self.output_dir, "operator_avg_score.png")
+            fig2.savefig(path2, dpi=150, bbox_inches="tight")
+            print(f"算子平均得分柱状图已保存至: {path2}")
+            plt.close(fig2)
+
+        except ImportError:
+            print("matplotlib/numpy 不可用，跳过算子权重绘图。")
 
 
 # ══════════════════════════════════════════════════════════════
@@ -1919,8 +2080,449 @@ def verify_rhc_solution(
 #  主程序入口
 # ══════════════════════════════════════════════════════════════
 
+# ── 随机种子（手动设置 1-10，控制破坏/修复算子及事件生成的随机性）──
+RANDOM_SEED = 9   # ← 在此修改，取值范围建议 1~10
+
+# ── 训练/测试模式开关 ──────────────────────────────────────────────────
+#   IF_TRAINING = 0：单次运行，使用完整算子池（默认正常模式）
+#   IF_TRAINING = 1：算子性能批量测试（13组配置 × 1场景 × 10种子，结果写入 docx）
+IF_TRAINING = 1  # ← 在此修改
+
+
+# ══════════════════════════════════════════════════════════════
+#  写入 Word 报告
+# ══════════════════════════════════════════════════════════════
+
+def write_benchmark_to_docx(results: List[Dict], output_path: str):
+    """
+    将批量测试结果写入 Word 文档。
+
+    results 中每条记录格式：
+      {
+        "mode": "destroy" | "repair",   # 测试类型
+        "op_name": str,                  # 被测算子名称
+        "fixed_op": str,                 # 固定搭配算子名称
+        "scenario": str,                 # 场景名称
+        "seed": int,
+        "profit": float,
+        "load_std": float,
+        "op_calls": int,
+        "op_total_score": float,
+        "op_avg_score": float,
+      }
+
+    最终 docx 结构：
+      - 破坏算子测试结果（每个算子一张汇总表）
+      - 修复算子测试结果（同上）
+    """
+    try:
+        from docx import Document
+        from docx.shared import Pt, Inches
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
+    except ImportError:
+        print("[警告] python-docx 未安装，跳过 docx 写入。请运行: pip install python-docx")
+        return
+
+    doc = Document()
+    doc.add_heading("算子性能配对测试报告（所有场景）", level=0)
+
+    import datetime
+    doc.add_paragraph(f"生成时间：{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    doc.add_paragraph(
+        "测试方案：破坏算子测试固定 RegretRepair；修复算子测试固定 ShipClusterDestroy。\n"
+        "每组配置在 1 个场景 × 10 个种子（0-9）上各运行一次，共 10 次。"
+    )
+
+    # ── 辅助函数：汇总同一算子+场景的统计 ──────────────────────────
+    def summarize(records):
+        """返回 {scenario: {mean_profit, std_profit, mean_load_std, mean_avg_score}}"""
+        from collections import defaultdict
+        import statistics
+        by_scene = defaultdict(list)
+        for r in records:
+            by_scene[r["scenario"]].append(r)
+        summary = {}
+        for scene, recs in by_scene.items():
+            profits    = [r["profit"]    for r in recs]
+            load_stds  = [r["load_std"]  for r in recs]
+            avg_scores = [r["op_avg_score"] for r in recs]
+            summary[scene] = {
+                "n":            len(profits),
+                "mean_profit":  sum(profits)   / len(profits),
+                "std_profit":   statistics.stdev(profits)   if len(profits) > 1 else 0.0,
+                "mean_load_std":sum(load_stds) / len(load_stds),
+                "mean_avg_score": sum(avg_scores) / len(avg_scores),
+            }
+        return summary
+
+    SCENE_ORDER = ["全球"]
+    metrics = [
+        ("平均收益（含奖励）",  "mean_profit",    ".2f"),
+        ("收益标准差（跨种子）", "std_profit",     ".2f"),
+        ("平均负载标准差",      "mean_load_std", ".2f"),
+        ("算子平均得分",        "mean_avg_score",".4f"),
+    ]
+
+    # ── 破坏算子结果 ────────────────────────────────────────────────
+    doc.add_heading("一、破坏算子测试结果（固定修复：RegretRepair）", level=1)
+    destroy_ops_names = sorted(
+        set(r["op_name"] for r in results if r["mode"] == "destroy")
+    )
+    for op_name in destroy_ops_names:
+        doc.add_heading(f"破坏算子：{op_name}", level=2)
+        recs = [r for r in results if r["mode"] == "destroy" and r["op_name"] == op_name]
+        summary = summarize(recs)
+
+        # 汇总表：列 = 场景，行 = 指标
+        table = doc.add_table(rows=1 + 4, cols=1 + len(SCENE_ORDER))
+        table.style = "Table Grid"
+        hdr_cells = table.rows[0].cells
+        hdr_cells[0].text = "指标"
+        for j, sc in enumerate(SCENE_ORDER):
+            hdr_cells[j + 1].text = sc
+        for i, (label, key, fmt) in enumerate(metrics):
+            row_cells = table.rows[i + 1].cells
+            row_cells[0].text = label
+            for j, sc in enumerate(SCENE_ORDER):
+                val = summary.get(sc, {}).get(key, float("nan"))
+                row_cells[j + 1].text = format(val, fmt) if val == val else "N/A"
+        doc.add_paragraph()
+
+        # 明细表（含每次种子结果）
+        doc.add_paragraph("▶ 明细（每次运行）：")
+        detail_table = doc.add_table(rows=1, cols=5)
+        detail_table.style = "Table Grid"
+        for idx, hdr in enumerate(["场景", "种子", "收益", "负载标准差", "算子平均得分"]):
+            detail_table.rows[0].cells[idx].text = hdr
+        for r in sorted(recs, key=lambda x: (x["scenario"], x["seed"])):
+            row = detail_table.add_row().cells
+            row[0].text = r["scenario"]
+            row[1].text = str(r["seed"])
+            row[2].text = f"{r['profit']:.2f}"
+            row[3].text = f"{r['load_std']:.2f}"
+            row[4].text = f"{r['op_avg_score']:.4f}"
+        doc.add_paragraph()
+
+    # ── 修复算子结果 ────────────────────────────────────────────────
+    doc.add_heading("二、修复算子测试结果（固定破坏：ShipClusterDestroy）", level=1)
+    repair_ops_names = sorted(
+        set(r["op_name"] for r in results if r["mode"] == "repair")
+    )
+    for op_name in repair_ops_names:
+        doc.add_heading(f"修复算子：{op_name}", level=2)
+        recs = [r for r in results if r["mode"] == "repair" and r["op_name"] == op_name]
+        summary = summarize(recs)
+
+        table = doc.add_table(rows=1 + 4, cols=1 + len(SCENE_ORDER))
+        table.style = "Table Grid"
+        hdr_cells = table.rows[0].cells
+        hdr_cells[0].text = "指标"
+        for j, sc in enumerate(SCENE_ORDER):
+            hdr_cells[j + 1].text = sc
+        for i, (label, key, fmt) in enumerate(metrics):
+            row_cells = table.rows[i + 1].cells
+            row_cells[0].text = label
+            for j, sc in enumerate(SCENE_ORDER):
+                val = summary.get(sc, {}).get(key, float("nan"))
+                row_cells[j + 1].text = format(val, fmt) if val == val else "N/A"
+        doc.add_paragraph()
+
+        doc.add_paragraph("▶ 明细（每次运行）：")
+        detail_table = doc.add_table(rows=1, cols=5)
+        detail_table.style = "Table Grid"
+        for idx, hdr in enumerate(["场景", "种子", "收益", "负载标准差", "算子平均得分"]):
+            detail_table.rows[0].cells[idx].text = hdr
+        for r in sorted(recs, key=lambda x: (x["scenario"], x["seed"])):
+            row = detail_table.add_row().cells
+            row[0].text = r["scenario"]
+            row[1].text = str(r["seed"])
+            row[2].text = f"{r['profit']:.2f}"
+            row[3].text = f"{r['load_std']:.2f}"
+            row[4].text = f"{r['op_avg_score']:.4f}"
+        doc.add_paragraph()
+
+    doc.save(output_path)
+    print(f"\n[完成] 测试报告已保存至: {output_path}")
+
+
+# ══════════════════════════════════════════════════════════════
+#  算子性能批量测试
+# ══════════════════════════════════════════════════════════════
+
+def run_operator_benchmark():
+    """
+    算子性能批量测试主函数（IF_TRAINING=1 时调用）。
+
+    测试方案：
+      - 破坏算子测试（8个）：固定修复算子 = RegretRepair
+      - 修复算子测试（5个）：固定破坏算子 = ShipClusterDestroy
+    每组 × 1个场景 × 10个种子 = 13 × 10 = 130 次运行
+
+    场景文件路径：
+      全球       : D:/desktop/data/全球/100艘船的航迹/ShipTraj.csv
+      太平洋     : D:/desktop/data/太平洋/100艘船的航迹/ShipTraj.csv
+      中国海岸线 : D:/desktop/data/中国海岸线/100艘船的航迹/ShipTraj.csv
+    """
+
+    # ── 实验配置 ──────────────────────────────────────────────────
+    SCENARIOS = {
+        "全球":        r"D:\desktop\data\全球\100艘船的航迹\ShipTraj.csv",
+    }
+    SEEDS = list(range(10))  # 0-9
+
+    # 破坏算子列表（固定搭配 RegretRepair）
+    DESTROY_OPS = [
+        ("ShipClusterDestroy",          ShipClusterDestroy),
+        ("ConflictNeighborhoodDestroy", ConflictNeighborhoodDestroy),
+        ("RandomDestroy",               RandomDestroy),
+        ("TimeWindowDestroy",           TimeWindowDestroy),
+        ("TailDestroy",                 TailDestroy),
+        ("LoadBalanceDestroy",          LoadBalanceDestroy),
+        ("IntervalDestroy",             IntervalDestroy),
+        ("OrbitPressureDestroy",        OrbitPressureDestroy),
+    ]
+    FIXED_REPAIR_CLS = RegretRepair
+
+    # 修复算子列表（固定搭配 ShipClusterDestroy）
+    REPAIR_OPS = [
+        ("RegretRepair",              RegretRepair),
+        ("EarliestCompletionRepair",  EarliestCompletionRepair),
+        ("BonusAwareRepair",          BonusAwareRepair),
+        ("LoadAwareRepair",           LoadAwareRepair),
+        ("GreedyProfitRepair",        GreedyProfitRepair),
+    ]
+    FIXED_DESTROY_CLS = ShipClusterDestroy
+
+    DOCX_OUTPUT = r"D:\desktop\配对算子-所有场景.docx"
+    OUTPUT_BASE  = r"D:\desktop\毕设\pythonProject\Sea\results_benchmark"
+
+    total_runs = (len(DESTROY_OPS) + len(REPAIR_OPS)) * len(SCENARIOS) * len(SEEDS)
+    print("=" * 70)
+    print(f"  算子性能批量测试启动")
+    print(f"  破坏算子数: {len(DESTROY_OPS)}  修复算子数: {len(REPAIR_OPS)}")
+    print(f"  场景数: {len(SCENARIOS)}  种子数: {len(SEEDS)}")
+    print(f"  总运行次数: {total_runs}")
+    print("=" * 70)
+
+    all_results: List[Dict] = []
+    run_idx = 0
+
+    def _single_run(mode, op_name, fixed_name, d_cls, r_cls,
+                    scenario_name, csv_path, seed):
+        """执行单次 RHC 并返回结果字典"""
+        run_output = os.path.join(OUTPUT_BASE, f"{mode}_{op_name}_{scenario_name}_s{seed}")
+        controller = RHCController(
+            time_offset=0.0,
+            total_duration=21600.0,
+            horizon_length=10800.0,
+            execution_step=3600.0,
+            moalns_iterations=2000,
+            num_ships=100,
+            num_satellites=12,
+            csv_path=csv_path,
+            random_seed=seed,
+            output_dir=run_output,
+            emergency_windows_file=r"D:\desktop\data\fixed_access_windows.txt",
+            num_emergency_events=3,
+            num_ship_turn_events=3,
+            destroy_cls=d_cls,
+            repair_cls=r_cls,
+        )
+        final_sol = controller.run()
+
+        from Main import compute_objective, compute_load_std
+        profit, _, _ = compute_objective(
+            final_sol, controller.all_ships, controller.global_satellites)
+        load_std = compute_load_std(final_sol, controller.global_satellites)
+
+        # 获取被测算子的统计数据
+        # 测试模式下只有一个破坏和一个修复算子
+        if mode == "destroy":
+            calls      = controller._op_destroy_calls[0]  if controller._op_destroy_calls  else 0
+            total_sc   = controller._op_destroy_scores[0] if controller._op_destroy_scores else 0.0
+        else:
+            calls      = controller._op_repair_calls[0]   if controller._op_repair_calls   else 0
+            total_sc   = controller._op_repair_scores[0]  if controller._op_repair_scores  else 0.0
+        avg_sc = total_sc / calls if calls > 0 else 0.0
+
+        return {
+            "mode":          mode,
+            "op_name":       op_name,
+            "fixed_op":      fixed_name,
+            "scenario":      scenario_name,
+            "seed":          seed,
+            "profit":        profit,
+            "load_std":      load_std,
+            "op_calls":      calls,
+            "op_total_score":total_sc,
+            "op_avg_score":  avg_sc,
+        }
+
+    # ── 统计辅助函数 ────────────────────────────────────────────
+    def _print_scene_summary(op_name, mode, scenario_name, recs):
+        """打印某算子在某场景下 10 个种子的统计摘要"""
+        import math
+        profits   = [r['profit']       for r in recs if not math.isnan(r['profit'])]
+        load_stds = [r['load_std']      for r in recs if not math.isnan(r['load_std'])]
+        avg_scores= [r['op_avg_score']  for r in recs]
+        tag = "破坏" if mode == "destroy" else "修复"
+        n = len(profits)
+        if n == 0:
+            print(f"  ┌── [{tag}={op_name}  场景={scenario_name}] 10 种子全部出错，无统计数据")
+            return
+        mean_p   = sum(profits) / n
+        std_p    = (sum((x - mean_p)**2 for x in profits) / n) ** 0.5
+        mean_ls  = sum(load_stds) / len(load_stds) if load_stds else float('nan')
+        mean_sc  = sum(avg_scores) / len(avg_scores) if avg_scores else 0.0
+        print(f"  ┌── [{tag}={op_name}  场景={scenario_name}  {n}/{len(recs)} 成功]")
+        print(f"  │   收益：均值={mean_p:.2f}  标准差={std_p:.2f}")
+        print(f"  │   负载标准差均值={mean_ls:.2f}  算子平均得分={mean_sc:.4f}")
+        print(f"  └──")
+
+    def _print_op_summary(op_name, mode, all_scenarios, recs):
+        """打印某算子在全部场景（共 30 个实验）的统计摘要"""
+        import math
+        tag = "破坏" if mode == "destroy" else "修复"
+        profits_all   = [r['profit']      for r in recs if not math.isnan(r['profit'])]
+        load_stds_all = [r['load_std']    for r in recs if not math.isnan(r['load_std'])]
+        scores_all    = [r['op_avg_score']for r in recs]
+        n_all = len(profits_all)
+        if n_all == 0:
+            print(f"  ═══ [{tag}={op_name}] 全部场景 {len(recs)} 次实验全部出错 ═══")
+            return
+        mean_p  = sum(profits_all) / n_all
+        std_p   = (sum((x - mean_p)**2 for x in profits_all) / n_all) ** 0.5
+        mean_ls = sum(load_stds_all) / len(load_stds_all) if load_stds_all else float('nan')
+        mean_sc = sum(scores_all) / len(scores_all) if scores_all else 0.0
+        print(f"  ╔══ [{tag}={op_name}] 全 {len(recs)} 次实验汇总（{n_all}/{len(recs)} 成功）")
+        print(f"  ║   全局收益：均值={mean_p:.2f}  标准差={std_p:.2f}")
+        print(f"  ║   全局负载标准差均值={mean_ls:.2f}  全局算子平均得分={mean_sc:.4f}")
+        # 按场景分组打印
+        for sc_name in all_scenarios:
+            sc_recs = [r for r in recs if r.get('scenario') == sc_name]
+            ps = [r['profit'] for r in sc_recs if not math.isnan(r['profit'])]
+            if ps:
+                m = sum(ps)/len(ps)
+                s = (sum((x-m)**2 for x in ps)/len(ps))**0.5
+                print(f"  ║     {sc_name}: n={len(ps)} 均值={m:.2f} σ={s:.2f}")
+            else:
+                print(f"  ║     {sc_name}: 全部失败")
+        print(f"  ╚══")
+
+    # ── 破坏算子测试 ─────────────────────────────────────────────
+    print("\n【第一阶段】破坏算子测试（固定修复：RegretRepair）")
+    for op_name, d_cls in DESTROY_OPS:
+        op_scene_recs = []   # 该算子所有场景、所有种子的记录
+        for scenario_name, csv_path in SCENARIOS.items():
+            scene_recs = []  # 当前算子 × 当前场景的 10 条记录
+            for seed in SEEDS:
+                run_idx += 1
+                print(f"\n  [{run_idx}/{total_runs}] 破坏={op_name} | "
+                      f"场景={scenario_name} | 种子={seed}")
+                try:
+                    rec = _single_run(
+                        mode="destroy",
+                        op_name=op_name,
+                        fixed_name="RegretRepair",
+                        d_cls=d_cls,
+                        r_cls=FIXED_REPAIR_CLS,
+                        scenario_name=scenario_name,
+                        csv_path=csv_path,
+                        seed=seed,
+                    )
+                    all_results.append(rec)
+                    scene_recs.append(rec)
+                    print(f"    → 收益={rec['profit']:.2f}  "
+                          f"负载标准差={rec['load_std']:.2f}  "
+                          f"算子平均得分={rec['op_avg_score']:.4f}")
+                except Exception as ex:
+                    print(f"    [错误] {ex}")
+                    err_rec = {
+                        "mode": "destroy", "op_name": op_name,
+                        "fixed_op": "RegretRepair",
+                        "scenario": scenario_name, "seed": seed,
+                        "profit": float("nan"), "load_std": float("nan"),
+                        "op_calls": 0, "op_total_score": 0.0, "op_avg_score": 0.0,
+                    }
+                    all_results.append(err_rec)
+                    scene_recs.append(err_rec)
+            # ── 场景小结（10 个种子完成）───────────────────────────
+            _print_scene_summary(
+                op_name=op_name, mode="destroy",
+                scenario_name=scenario_name, recs=scene_recs,
+            )
+            op_scene_recs.extend(scene_recs)
+        # ── 算子全局小结（所有场景 30 次完成）────────────────────
+        _print_op_summary(
+            op_name=op_name, mode="destroy",
+            all_scenarios=list(SCENARIOS.keys()), recs=op_scene_recs,
+        )
+
+    # ── 修复算子测试 ─────────────────────────────────────────────
+    print("\n【第二阶段】修复算子测试（固定破坏：ShipClusterDestroy）")
+    for op_name, r_cls in REPAIR_OPS:
+        op_scene_recs = []
+        for scenario_name, csv_path in SCENARIOS.items():
+            scene_recs = []
+            for seed in SEEDS:
+                run_idx += 1
+                print(f"\n  [{run_idx}/{total_runs}] 修复={op_name} | "
+                      f"场景={scenario_name} | 种子={seed}")
+                try:
+                    rec = _single_run(
+                        mode="repair",
+                        op_name=op_name,
+                        fixed_name="ShipClusterDestroy",
+                        d_cls=FIXED_DESTROY_CLS,
+                        r_cls=r_cls,
+                        scenario_name=scenario_name,
+                        csv_path=csv_path,
+                        seed=seed,
+                    )
+                    all_results.append(rec)
+                    scene_recs.append(rec)
+                    print(f"    → 收益={rec['profit']:.2f}  "
+                          f"负载标准差={rec['load_std']:.2f}  "
+                          f"算子平均得分={rec['op_avg_score']:.4f}")
+                except Exception as ex:
+                    print(f"    [错误] {ex}")
+                    err_rec = {
+                        "mode": "repair", "op_name": op_name,
+                        "fixed_op": "ShipClusterDestroy",
+                        "scenario": scenario_name, "seed": seed,
+                        "profit": float("nan"), "load_std": float("nan"),
+                        "op_calls": 0, "op_total_score": 0.0, "op_avg_score": 0.0,
+                    }
+                    all_results.append(err_rec)
+                    scene_recs.append(err_rec)
+            # ── 场景小结（10 个种子完成）───────────────────────────
+            _print_scene_summary(
+                op_name=op_name, mode="repair",
+                scenario_name=scenario_name, recs=scene_recs,
+            )
+            op_scene_recs.extend(scene_recs)
+        # ── 算子全局小结（所有场景 30 次完成）────────────────────
+        _print_op_summary(
+            op_name=op_name, mode="repair",
+            all_scenarios=list(SCENARIOS.keys()), recs=op_scene_recs,
+        )
+
+    # ── 写入 Word 报告 ────────────────────────────────────────────
+    print(f"\n[汇总] 全部 {run_idx} 次运行完成，正在写入 Word 报告...")
+    write_benchmark_to_docx(all_results, DOCX_OUTPUT)
+    return all_results
+
 def run_rhc():
-    """执行 RHC 滚动时域调度（含事件驱动即时重规划）"""
+    """执行 RHC 滚动时域调度（含事件驱动即时重规划）
+    若 IF_TRAINING == 1，则改为运行算子性能批量测试。
+    """
+    # ── IF_TRAINING 开关 ────────────────────────────────────────
+    if IF_TRAINING == 1:
+        print("IF_TRAINING=1：进入算子性能批量测试模式")
+        run_operator_benchmark()
+        return None
+
+    # ── 以下为正常单次运行（IF_TRAINING=0）─────────────────────
     # 注意：窗口数据从 0s 开始，持续到约 86100s
     # 因此规划区间为 [0, 86400)，时长仍为 86400s（24h）
     controller = RHCController(
@@ -1932,12 +2534,12 @@ def run_rhc():
         num_ships=100,
         num_satellites=12,
         csv_path=r"D:\desktop\data\全球\100艘船的航迹\ShipTraj.csv",
-        random_seed=42,
+        random_seed=RANDOM_SEED,
         output_dir=r"D:\desktop\毕设\pythonProject\Sea\results_rhc",
         # ── 事件驱动参数 ──────────────────────────────
         emergency_windows_file=r"D:\desktop\data\fixed_access_windows.txt",
-        num_emergency_events=10,   # 固定地点突发事件数量
-        num_ship_turn_events=10,   # 船突然转向事件数量
+        num_emergency_events=3,    # 固定地点突发事件数量
+        num_ship_turn_events=3,    # 船突然转向事件数量
     )
 
     # 运行 RHC
