@@ -50,12 +50,8 @@ from Model import (
     ScheduledTask, Solution, ConstraintChecker
 )
 from 算子 import (
-    DestroyHeu, RandomDestroy, ProfitDestroy, TimeWindowDestroy, ShipClusterDestroy,
-    LoadBalanceDestroy, IntervalDestroy, TailDestroy,
-    OrbitPressureDestroy, BoundaryDestroy, ConflictNeighborhoodDestroy,
-    RepairHeu, GreedyProfitRepair, RegretRepair,
-    EarliestCompletionRepair, LoadAwareRepair,
-    BonusAwareRepair, ExecutionFirstRepair,
+    DestroyHeu, ShipClusterDestroy, LoadBalanceDestroy, IntervalDestroy,
+    RepairHeu, GreedyProfitRepair, RegretRepair, EarliestCompletionRepair,
 )
 from 船和任务 import generate_ships_and_tasks
 from 卫星和窗口 import generate_satellites
@@ -2272,24 +2268,17 @@ def run_operator_benchmark():
 
     # 破坏算子列表（固定搭配 RegretRepair）
     DESTROY_OPS = [
-        ("ShipClusterDestroy",          ShipClusterDestroy),
-        ("ConflictNeighborhoodDestroy", ConflictNeighborhoodDestroy),
-        ("RandomDestroy",               RandomDestroy),
-        ("TimeWindowDestroy",           TimeWindowDestroy),
-        ("TailDestroy",                 TailDestroy),
-        ("LoadBalanceDestroy",          LoadBalanceDestroy),
-        ("IntervalDestroy",             IntervalDestroy),
-        ("OrbitPressureDestroy",        OrbitPressureDestroy),
+        ("IntervalDestroy",    IntervalDestroy),
+        ("LoadBalanceDestroy", LoadBalanceDestroy),
+        ("ShipClusterDestroy", ShipClusterDestroy),
     ]
     FIXED_REPAIR_CLS = RegretRepair
 
     # 修复算子列表（固定搭配 ShipClusterDestroy）
     REPAIR_OPS = [
-        ("RegretRepair",              RegretRepair),
-        ("EarliestCompletionRepair",  EarliestCompletionRepair),
-        ("BonusAwareRepair",          BonusAwareRepair),
-        ("LoadAwareRepair",           LoadAwareRepair),
-        ("GreedyProfitRepair",        GreedyProfitRepair),
+        ("GreedyProfitRepair",       GreedyProfitRepair),
+        ("RegretRepair",             RegretRepair),
+        ("EarliestCompletionRepair", EarliestCompletionRepair),
     ]
     FIXED_DESTROY_CLS = ShipClusterDestroy
 

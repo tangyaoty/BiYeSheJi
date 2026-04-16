@@ -85,22 +85,27 @@ def load_windows_from_csv(file_path: str, satellite_id: int) -> List[TimeWindow]
     return windows
 
 
-def generate_satellites(num_sats: int = 12) -> List[Satellite]:
+def generate_satellites(num_sats: int = 12,
+                        base_dir: str = r"D:\desktop\data\输出") -> List[Satellite]:
     """
     生成 num_sats 颗卫星，每颗卫星从对应的单一文件中读取可见窗口数据。
     文件命名规则：access_windows_SAT-{sat_index}.csv
+
+    Parameters
+    ----------
+    num_sats : int
+        卫星数量，默认 12。
+    base_dir : str
+        包含 access_windows_SAT-*.csv 文件的目录路径。
+        默认使用全球场景目录；传入多场景目录下的某个场景子目录即可切换场景。
     """
-    base_dir = r"D:\desktop\data\输出"
     satellites = []
 
-    for sat_index in range(1, num_sats + 1):  # 文件名以1开始，但sat_id使用0-based
-        file_index = sat_index
+    for sat_index in range(1, num_sats + 1):
         sat_id = sat_index - 1  # 0-based sat_id
-        win_file = os.path.join(base_dir, f"access_windows_SAT-{file_index}.csv")
+        win_file = os.path.join(base_dir, f"access_windows_SAT-{sat_index}.csv")
 
-        print(f"正在读取卫星文件（编号文件） {win_file}，对应 sat_id={sat_id}")
         windows = load_windows_from_csv(win_file, satellite_id=sat_id)
-        print(f"卫星 sat_id={sat_id}: 合并后共 {len(windows)} 个窗口")
 
         sat = Satellite(
             sat_id=sat_id,

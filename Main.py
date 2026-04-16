@@ -6,12 +6,8 @@ from Model import (
     Ship, Satellite, Task, TaskType, TimeWindow,
     ScheduledTask, Solution, ConstraintChecker
 )
-from 算子 import (DestroyHeu, RandomDestroy, ProfitDestroy, TimeWindowDestroy, ShipClusterDestroy,
-                   LoadBalanceDestroy, IntervalDestroy, TailDestroy,
-                   OrbitPressureDestroy, BoundaryDestroy, ConflictNeighborhoodDestroy,
-                   RepairHeu, GreedyProfitRepair, RegretRepair,
-                   EarliestCompletionRepair, LoadAwareRepair,
-                   BonusAwareRepair, ExecutionFirstRepair)
+from 算子 import (DestroyHeu, ShipClusterDestroy, LoadBalanceDestroy, IntervalDestroy,
+                   RepairHeu, GreedyProfitRepair, RegretRepair, EarliestCompletionRepair)
 import math
 from typing import List, Dict, Tuple, Optional
 
@@ -467,24 +463,14 @@ class MOALNSOptimizer:
             self.repair_ops  = [repair_cls(self.satellites, plan_duration=self.plan_duration)]
         else:
             self.destroy_ops = [
-                RandomDestroy(),
-                ProfitDestroy(),
-                TimeWindowDestroy(),
-                ShipClusterDestroy(),
-                LoadBalanceDestroy(),
                 IntervalDestroy(),
-                TailDestroy(),
-                OrbitPressureDestroy(),
-                BoundaryDestroy(),
-                ConflictNeighborhoodDestroy(),
+                LoadBalanceDestroy(),
+                ShipClusterDestroy(),
             ]
             self.repair_ops = [
                 GreedyProfitRepair(self.satellites, plan_duration=self.plan_duration),
                 RegretRepair(self.satellites, plan_duration=self.plan_duration),
                 EarliestCompletionRepair(self.satellites, plan_duration=self.plan_duration),
-                LoadAwareRepair(self.satellites, plan_duration=self.plan_duration),
-                BonusAwareRepair(self.satellites, plan_duration=self.plan_duration),
-                ExecutionFirstRepair(self.satellites, plan_duration=self.plan_duration),
             ]
 
         # 算子权重和分数
@@ -504,6 +490,332 @@ class MOALNSOptimizer:
         self._global_repair_scores  = [0.0] * len(self.repair_ops)
         # 权重历史：每段结束后记录一次 {iter: int, d_weights: list, r_weights: list}
         self._weight_history: List[Dict] = []
+
+    # ── DRL 接口：外部策略直接指定算子对 ───────────────────────
+    def set_operator_pair(self, destroy_idx: int, repair_idx: int):
+        """由 DRL agent 在每步开始前调用，强制指定本步使用的算子对索引。"""
+        self._forced_destroy_idx = destroy_idx
+        self._forced_repair_idx  = repair_idx
+
+    def clear_forced_pair(self):
+        """清除强制算子对，恢复轮盘赌选择。"""
+        self._forced_destroy_idx = None
+        self._forced_repair_idx  = None
+
+    def get_state_vector(self) -> List[float]:
+        """
+        构造供 DRL 使用的状态向量（固定维度）。
+        调用方应在每次 step 前调用此方法获取当前状态。
+        依赖 self._step_context 中由 step_once() 维护的运行时状态。
+        """
+        ctx = getattr(self, '_step_context', None)
+        if ctx is None:
+            return [0.0] * self.STATE_DIM
+
+        current_sol  = ctx['current_sol']
+        current_objs = ctx['current_objs']
+        total_iter   = ctx['total_iter']
+        max_iter     = ctx['max_iterations']
+        temperature  = ctx['temperature']
+
+        # ── 当前解质量 ──────────────────────────────────────
+        cur_profit  = -current_objs[0]
+        best_entry  = self.archive.best_by_obj1()
+        best_profit = -best_entry[1][0]
+        init_profit = max(ctx.get('init_profit', 1.0), 1.0)
+
+        profit_norm      = cur_profit  / init_profit
+        best_profit_norm = best_profit / init_profit
+
+        # 最近 k 步收益变化
+        k = 10
+        hist = ctx.get('profit_history', [])
+        if len(hist) >= 2:
+            recent = hist[-k:]
+            delta_recent = (recent[-1] - recent[0]) / (init_profit * max(len(recent) - 1, 1))
+        else:
+            delta_recent = 0.0
+
+        archive_fill = self.archive.size() / max(self.archive.max_size, 1)
+
+        # ── 卫星负载 ─────────────────────────────────────────
+        loads = []
+        for sat in self.satellites:
+            total_t = sum(st.end_time - st.start_time
+                          for st in sat.scheduled_tasks)
+            loads.append(total_t)
+        if loads:
+            mean_load = sum(loads) / len(loads)
+            max_load  = max(loads)
+            load_std  = (sum((l - mean_load) ** 2 for l in loads) / len(loads)) ** 0.5
+            load_cv   = load_std / (mean_load + 1e-6)
+            plan_t    = max(ctx.get('plan_duration', 86400.0), 1.0)
+            load_std_norm = load_std / plan_t
+        else:
+            mean_load = max_load = load_std = load_cv = load_std_norm = 0.0
+
+        # ── 调度进度 ──────────────────────────────────────────
+        all_ships = self.all_ships
+        total_ships = max(len(all_ships), 1)
+        scheduled_ids = set(current_sol.task_id_to_scheduled.keys())
+        all_task_ids  = {t.task_id for ship in all_ships for t in ship.tasks}
+        scheduled_ratio = len(scheduled_ids) / max(len(all_task_ids), 1)
+
+        seek_done = identify_done = track_done = bonus_done = 0
+        for ship in all_ships:
+            has_s = has_i = has_t = False
+            for task in ship.tasks:
+                if task.task_id not in scheduled_ids:
+                    continue
+                tv = task.task_type.value
+                if tv == "Seek":     has_s = True
+                elif tv == "Identify": has_i = True
+                elif tv == "Track":  has_t = True
+            if has_s: seek_done     += 1
+            if has_i: identify_done += 1
+            if has_t: track_done    += 1
+            if has_s and has_i and has_t: bonus_done += 1
+
+        seek_ratio    = seek_done     / total_ships
+        identify_ratio= identify_done / total_ships
+        track_ratio   = track_done    / total_ships
+        bonus_ratio   = bonus_done    / total_ships
+
+        # ── 搜索进度 ──────────────────────────────────────────
+        iter_progress = total_iter / max(max_iter, 1)
+        temp_norm     = min(temperature / max(ctx.get('init_temperature', 50.0), 1.0), 1.0)
+        seg_progress  = (total_iter % max(ctx.get('segment_size', 50), 1)) \
+                        / max(ctx.get('segment_size', 50), 1)
+
+        # ── 算子历史表现（9 对：3破坏 × 3修复）──────────────────
+        n_d = len(self.destroy_ops)
+        n_r = len(self.repair_ops)
+        seg_scores = ctx.get('seg_op_scores', [[0.0] * n_r for _ in range(n_d)])
+        seg_counts = ctx.get('seg_op_counts', [[0]   * n_r for _ in range(n_d)])
+        seg_freq   = ctx.get('seg_op_freq',   [[0]   * n_r for _ in range(n_d)])
+        total_calls = max(sum(seg_freq[d][r] for d in range(n_d) for r in range(n_r)), 1)
+
+        op_avg_scores = []
+        op_freq_norm  = []
+        for d in range(n_d):
+            for r in range(n_r):
+                c = seg_counts[d][r]
+                op_avg_scores.append(seg_scores[d][r] / c if c > 0 else 0.0)
+                op_freq_norm.append(seg_freq[d][r] / total_calls)
+
+        # ── 拼接状态向量 ──────────────────────────────────────
+        state = [
+            profit_norm,          # 0
+            best_profit_norm,     # 1
+            delta_recent,         # 2
+            archive_fill,         # 3
+            load_std_norm,        # 4
+            max_load / (ctx.get('plan_duration', 86400.0) + 1e-6),  # 5
+            load_cv,              # 6
+            scheduled_ratio,      # 7
+            seek_ratio,           # 8
+            identify_ratio,       # 9
+            track_ratio,          # 10
+            bonus_ratio,          # 11
+            iter_progress,        # 12
+            temp_norm,            # 13
+            seg_progress,         # 14
+        ]
+        state.extend(op_avg_scores)   # 15~23  (9 个)
+        state.extend(op_freq_norm)    # 24~32  (9 个)
+        # 总维度 = 15 + 9 + 9 = 33
+        return state
+
+    # 状态维度常量
+    STATE_DIM = 33
+
+    def step_once(self,
+                  destroy_idx: int,
+                  repair_idx: int,
+                  min_remove: int = 3,
+                  max_remove: int = 15,
+                  score_s1: float = 10.0,
+                  score_s2: float = 6.0,
+                  score_s3: float = 2.0,
+                  cooling_rate: float = 0.998,
+                  weight_decay: float = 0.8,
+                  ) -> Tuple[float, bool]:
+        """
+        执行 ALNS 的单步迭代（供 DRL 环境调用）。
+
+        Parameters
+        ----------
+        destroy_idx : int  破坏算子索引 (0~n_destroy-1)
+        repair_idx  : int  修复算子索引 (0~n_repair-1)
+
+        Returns
+        -------
+        reward : float   本步的即时奖励
+        done   : bool    episode 是否结束
+        """
+        ctx = self._step_context
+        current_sol   = ctx['current_sol']
+        current_objs  = ctx['current_objs']
+        temperature   = ctx['temperature']
+        total_iter    = ctx['total_iter']
+        max_iterations= ctx['max_iterations']
+        segment_size  = ctx['segment_size']
+
+        di = destroy_idx
+        ri = repair_idx
+
+        # 快照
+        snap_windows   = self._snapshot_windows()
+        snap_sol       = current_sol.clone()
+        snap_sat_tasks = {sat.sat_id: list(sat.scheduled_tasks)
+                          for sat in self.satellites}
+
+        # 破坏
+        remove_count = self.rng.randint(min_remove, max_remove)
+        to_remove = self.destroy_ops[di].destroy(
+            current_sol, remove_count, self.successor_map, self.rng)
+
+        bank: List[Task] = []
+        for tid in to_remove:
+            st = current_sol.remove_task(tid)
+            if st is None:
+                continue
+            self.satellites[st.satellite_id].remove_scheduled_task(tid)
+            interval = (st.start_time, st.end_time)
+            released = False
+            for w in self.satellites[st.satellite_id].windows:
+                if (w.ship_id == st.demand_task.ship_id
+                        and w.start_time <= st.start_time
+                        and w.end_time >= st.end_time
+                        and interval in w.occupied_intervals):
+                    w.occupied_intervals.remove(interval)
+                    st.window = w
+                    released = True
+                    break
+            if not released and st.window is not None:
+                if interval in st.window.occupied_intervals:
+                    st.window.occupied_intervals.remove(interval)
+            bank.append(st.demand_task)
+
+        # 修复
+        self.repair_ops[ri].repair(
+            current_sol, bank, self.satellites, self.successor_map, self.rng)
+
+        new_objs = compute_objectives_mo(current_sol, self.all_ships, self.satellites)
+
+        # 更新档案
+        added_to_archive = self.archive.try_add(current_sol, new_objs)
+
+        # 接受准则
+        reward = 0.0
+        new_dom_cur = dominates(new_objs, current_objs)
+        cur_dom_new = dominates(current_objs, new_objs)
+
+        if new_dom_cur:
+            ctx['current_objs'] = new_objs
+            reward = score_s1 if added_to_archive else score_s2
+        elif cur_dom_new:
+            self._restore_windows(snap_windows)
+            ctx['current_sol'] = snap_sol
+            for sat in self.satellites:
+                sat.scheduled_tasks = list(snap_sat_tasks[sat.sat_id])
+                sat.invalidate_cache()
+            if added_to_archive:
+                reward = score_s2
+        else:
+            delta = -(new_objs[0] - current_objs[0])
+            if temperature > 1e-10:
+                accept_prob = math.exp(delta / temperature) if delta < 0 else 1.0
+            else:
+                accept_prob = 1.0 if delta >= 0 else 0.0
+            if self.rng.random() < accept_prob:
+                ctx['current_objs'] = new_objs
+                reward = score_s3 if added_to_archive else 0.0
+            else:
+                self._restore_windows(snap_windows)
+                ctx['current_sol'] = snap_sol
+                for sat in self.satellites:
+                    sat.scheduled_tasks = list(snap_sat_tasks[sat.sat_id])
+                    sat.invalidate_cache()
+                if added_to_archive:
+                    reward = score_s2
+
+        # 帕累托改进奖励（额外加分）
+        if added_to_archive:
+            reward += 2.0
+
+        # 更新统计
+        n_d = len(self.destroy_ops)
+        n_r = len(self.repair_ops)
+        ctx['seg_op_scores'][di][ri] += reward
+        ctx['seg_op_counts'][di][ri] += 1
+        ctx['seg_op_freq'][di][ri]   += 1
+        ctx['profit_history'].append(-ctx['current_objs'][0])
+
+        # 降温 & 计数
+        ctx['temperature'] = temperature * cooling_rate
+        ctx['total_iter']  = total_iter + 1
+
+        # 周期刷新当前解
+        if ctx['total_iter'] % 50 == 0 and self.archive.size() > 0:
+            arch_sol, arch_objs = self.archive.random_solution(self.rng)
+            ctx['current_sol']  = copy.deepcopy(arch_sol)
+            ctx['current_objs'] = arch_objs
+            self._restore_windows_from_sol(ctx['current_sol'])
+            self._sync_satellites(ctx['current_sol'])
+
+        # 段末更新权重（按 segment_size 触发）
+        if ctx['total_iter'] % segment_size == 0:
+            for d in range(n_d):
+                for r in range(n_r):
+                    c = ctx['seg_op_counts'][d][r]
+                    avg = ctx['seg_op_scores'][d][r] / c if c > 0 else 0.0
+                    self.destroy_weights[d] = max(
+                        0.01, weight_decay * self.destroy_weights[d] + (1 - weight_decay) * avg)
+                    self.repair_weights[r]  = max(
+                        0.01, weight_decay * self.repair_weights[r]  + (1 - weight_decay) * avg)
+            ctx['seg_op_scores'] = [[0.0] * n_r for _ in range(n_d)]
+            ctx['seg_op_counts'] = [[0]   * n_r for _ in range(n_d)]
+
+        done = ctx['total_iter'] >= max_iterations
+        return reward, done
+
+    def init_step_context(self,
+                          initial_sol: Solution,
+                          max_iterations: int = 2000,
+                          init_temperature: float = 50.0,
+                          segment_size: int = 50,
+                          plan_duration: float = 86400.0):
+        """
+        初始化单步执行所需的运行时上下文，episode 开始前调用一次。
+        """
+        self._sync_satellites(initial_sol)
+        self._restore_windows_from_sol(initial_sol)
+        init_objs = compute_objectives_mo(initial_sol, self.all_ships, self.satellites)
+        self.archive.entries.clear()
+        self.archive.try_add(initial_sol, init_objs)
+
+        n_d = len(self.destroy_ops)
+        n_r = len(self.repair_ops)
+        self._step_context = {
+            'current_sol':    copy.deepcopy(initial_sol),
+            'current_objs':   init_objs,
+            'temperature':    init_temperature,
+            'total_iter':     0,
+            'max_iterations': max_iterations,
+            'segment_size':   segment_size,
+            'init_profit':    max(-init_objs[0], 1.0),
+            'init_temperature': init_temperature,
+            'plan_duration':  plan_duration,
+            'profit_history': [-init_objs[0]],
+            'seg_op_scores':  [[0.0] * n_r for _ in range(n_d)],
+            'seg_op_counts':  [[0]   * n_r for _ in range(n_d)],
+            'seg_op_freq':    [[0]   * n_r for _ in range(n_d)],
+        }
+        self.destroy_weights = [1.0] * n_d
+        self.repair_weights  = [1.0] * n_r
+        self._forced_destroy_idx = None
+        self._forced_repair_idx  = None
 
     def _select_operator(self, weights: List[float]) -> int:
         """轮盘赌选择算子索引"""
