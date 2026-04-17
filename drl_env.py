@@ -11,8 +11,8 @@ from gymnasium import spaces
 
 # ── 场景与数据路径 ────────────────────────────────────────────
 SCENE_BASE   = r"D:\desktop\data\多场景数据"
-TRAIN_SCENES = [f"场景{i}" for i in range(1, 14)]   # 1-13
-TEST_SCENES  = [f"场景{i}" for i in range(14, 16)]   # 14-15
+TRAIN_SCENES = [f"场景{i}" for i in range(1, 12)]    # 1-11
+TEST_SCENES  = [f"场景{i}" for i in range(12, 14)]   # 12-13
 TEST_SEEDS   = [0, 1, 2]
 SHIP_CSV     = r"D:\desktop\data\全球\100艘船的航迹\ShipTraj.csv"
 
@@ -205,10 +205,15 @@ class ALNSEnv(gym.Env):
 
         state = np.array(self._optimizer.get_state_vector(), dtype=np.float32)
         info  = {
-            "iter":    ctx["total_iter"],
-            "profit":  cur_profit,
+            "iter":         ctx["total_iter"],
+            "profit":       cur_profit,
+            "load_std":     cur_load_std,
             "archive_size": self._optimizer.archive.size(),
         }
+        # done 时补充最终档案最优收益，供回调直接读取
+        if done:
+            best_entry = self._optimizer.archive.best_by_obj1()
+            info["final_profit"] = -best_entry[1][0] if best_entry else cur_profit
         return state, float(reward), done, False, info
 
     # ── render / close ───────────────────────────────────────

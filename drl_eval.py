@@ -6,7 +6,7 @@ drl_eval.py — 在测试场景 14-15 上评估 PPO 策略，并与基线对比
   - adaptive  : ALNS 自适应权重（原始 run() 流程）
   - fixed_best: 固定使用动作 4（LoadBalanceDestroy + RegretRepair，经验最优）
 
-测试：场景 14、15，各用种子 0/1/2，取均值±标准差
+测试：场景 12、13，各用种子 0/1/2，取均值±标准差
 """
 import os
 import sys

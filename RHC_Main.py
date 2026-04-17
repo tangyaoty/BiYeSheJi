@@ -806,12 +806,12 @@ class RHCController:
                 seed=self.random_seed + 1111,
                 num_events=self.num_emergency_events,
                 t_start=0.0,
-                t_stop=21600.0,
+                t_stop=86400.0,
                 start_id=1,
             )
 
             print(f"[初始化] 固定地点突发事件共 {len(pending_events)} 个"
-                  f"，均匀分布在 0s~21600s:")
+                  f"，均匀分布在 0s~86400s:")
             for ev in pending_events:
                 rel_t = (ev.trigger_time - self.time_offset) / 3600
                 print(f"  事件#{ev.event_id:02d} +{rel_t:.2f}h"
@@ -826,11 +826,11 @@ class RHCController:
                 seed=self.random_seed + 2222,
                 num_events=self.num_ship_turn_events,
                 t_start=0.0,
-                t_stop=21600.0,
+                t_stop=86400.0,
                 start_id=1001,
             )
             print(f"\n[初始化] 船突然转向事件共 {len(ship_turn_pending)} 个"
-                  f"，均匀分布在 0s~21600s:")
+                  f"，均匀分布在 0s~86400s:")
             for ev in ship_turn_pending:
                 rel_t = (ev.trigger_time - self.time_offset) / 3600
                 print(f"  转向事件#{ev.event_id:04d} +{rel_t:.2f}h"
@@ -2302,7 +2302,7 @@ def run_operator_benchmark():
         run_output = os.path.join(OUTPUT_BASE, f"{mode}_{op_name}_{scenario_name}_s{seed}")
         controller = RHCController(
             time_offset=0.0,
-            total_duration=21600.0,
+            total_duration=86400.0,
             horizon_length=10800.0,
             execution_step=3600.0,
             moalns_iterations=2000,
@@ -2516,7 +2516,7 @@ def run_rhc():
     # 因此规划区间为 [0, 86400)，时长仍为 86400s（24h）
     controller = RHCController(
         time_offset=0.0,           # 窗口数据起始时间偏移（秒）
-        total_duration=21600.0,    # 规划总时长 6小时
+        total_duration=86400.0,    # 规划总时长 24小时
         horizon_length=10800.0,    # 规划窗口 3小时
         execution_step=3600.0,     # 执行步长 1小时
         moalns_iterations=2000,    # 每步MOALNS迭代数
@@ -2527,8 +2527,8 @@ def run_rhc():
         output_dir=r"D:\desktop\毕设\pythonProject\Sea\results_rhc",
         # ── 事件驱动参数 ──────────────────────────────
         emergency_windows_file=r"D:\desktop\data\fixed_access_windows.txt",
-        num_emergency_events=3,    # 固定地点突发事件数量
-        num_ship_turn_events=3,    # 船突然转向事件数量
+        num_emergency_events=10,   # 固定地点突发事件数量
+        num_ship_turn_events=10,   # 船突然转向事件数量
     )
 
     # 运行 RHC

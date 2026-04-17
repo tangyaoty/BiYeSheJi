@@ -6,20 +6,22 @@ drl_train.py — 使用 PPO (stable-baselines3) 训练 ALNS 算子选择策略
 """
 import os
 import sys
+import time
+import numpy as np
 sys.path.insert(0, r"D:\desktop\毕设\BiYeSheJi")
 
 from stable_baselines3 import PPO
 from stable_baselines3.common.env_util import make_vec_env
-from stable_baselines3.common.vec_env import SubprocVecEnv, DummyVecEnv
+from stable_baselines3.common.vec_env import SubprocVecEnv, DummyVecEnv, VecNormalize
 from stable_baselines3.common.callbacks import (
-    EvalCallback, CheckpointCallback, CallbackList
+    EvalCallback, CheckpointCallback, CallbackList, BaseCallback
 )
 from stable_baselines3.common.monitor import Monitor
 
 from drl_env import ALNSEnv, TEST_SCENES, TEST_SEEDS, SCENE_BASE, SHIP_CSV
 
 # ── 超参 ──────────────────────────────────────────────────────
-TOTAL_TIMESTEPS   = 2_000_000
+TOTAL_TIMESTEPS   = 200000
 N_ENVS            = 1          # 单进程（ALNS 内部已多线程），改为 >1 需 SubprocVecEnv
 MAX_ITER_PER_EP   = 2000
 N_STEPS           = 2048       # PPO rollout 长度
@@ -30,6 +32,8 @@ CLIP_RANGE        = 0.2
 GAMMA             = 0.99
 GAE_LAMBDA        = 0.95
 ENT_COEF          = 0.01       # 鼓励探索
+VF_COEF           = 0.5        # 值函数损失权重（默认0.5）
+MAX_GRAD_NORM     = 0.5        # 梯度裁剪
 
 MODEL_DIR  = r"D:\desktop\毕设\BiYeSheJi\drl_models"
 LOG_DIR    = r"D:\desktop\毕设\BiYeSheJi\drl_results"
@@ -47,10 +51,116 @@ def make_train_env():
 
 
 def make_eval_env():
-    """评估环境：固定场景14，种子0"""
+    """评估环境：固定圶14，种嬅0"""
     env = ALNSEnv(mode="test", max_iterations=MAX_ITER_PER_EP)
     env = Monitor(env)
     return env
+
+
+class TrainingProgressCallback(BaseCallback):
+    """
+    每个 episode 结束时打印训练进度信息：
+      - episode 的实际调度收益（从 env.step info 直接读取）
+      - 负载标准差、Pareto 档案大小
+      - 训练速度（steps/s）
+    """
+    def __init__(self, print_freq: int = 1, verbose: int = 1):
+        super().__init__(verbose)
+        self.print_freq   = print_freq
+        self.ep_count     = 0
+        self.ep_profits   = []
+        self.ep_load_stds = []
+        self._t_start     = None
+        self._step_start  = 0
+        # 每个并行 env 单独维护当前 episode 的最新指标
+        self._env_profit:   dict = {}
+        self._env_load_std: dict = {}
+        self._env_arch:     dict = {}
+
+    def _on_training_start(self) -> None:
+        self._t_start    = time.time()
+        self._step_start = 0
+        print("\n" + "=" * 70)
+        print(f"  训练开始 | 总目标步数: {TOTAL_TIMESTEPS:,} | MaxIter/ep: {MAX_ITER_PER_EP}")
+        print("=" * 70)
+        print(f"  {'ep':>6}  {'steps':>8}  {'profit':>10}  "
+              f"{'load_std':>10}  {'arch':>5}  {'speed':>8}")
+        print("-" * 70)
+
+    def _on_step(self) -> bool:
+        infos  = self.locals.get("infos", [])
+        dones  = self.locals.get("dones", [])
+
+        for i, info in enumerate(infos):
+            # 每步都更新当前 episode 的最新指标（覆盖写）
+            if "profit" in info:
+                self._env_profit[i]   = float(info["profit"])
+            if "load_std" in info:
+                self._env_load_std[i] = float(info["load_std"])
+            if "archive_size" in info:
+                self._env_arch[i]     = int(info["archive_size"])
+
+            # episode 结束：done=True 时汇总本轮指标
+            if i < len(dones) and dones[i]:
+                self.ep_count += 1
+
+                # 优先从 terminal_info（SB3 自动存储的最后一步 info）读取
+                terminal_info = info.get("terminal_info", info)
+                # final_profit = 档案最优收益（done时写入）；退化到当前步profit
+                profit   = float(terminal_info.get("final_profit",
+                                  terminal_info.get("profit",
+                                  self._env_profit.get(i, float("nan")))))
+                load_std = float(terminal_info.get("load_std",
+                                  self._env_load_std.get(i, float("nan"))))
+                arch     = int(terminal_info.get("archive_size",
+                                self._env_arch.get(i, 0)))
+
+                self.ep_profits.append(profit)
+                self.ep_load_stds.append(load_std)
+
+                # 写入 TensorBoard
+                self.logger.record("episode/profit",       profit)
+                self.logger.record("episode/load_std",     load_std)
+                self.logger.record("episode/archive_size", arch)
+                self.logger.dump(self.num_timesteps)
+
+                # 清除该 env 的缓存
+                self._env_profit.pop(i, None)
+                self._env_load_std.pop(i, None)
+                self._env_arch.pop(i, None)
+
+                if self.ep_count % self.print_freq == 0:
+                    elapsed  = time.time() - self._t_start
+                    steps    = self.num_timesteps
+                    speed    = (steps - self._step_start) / max(elapsed, 1e-9)
+                    self._t_start    = time.time()
+                    self._step_start = steps
+                    window   = min(10, len(self.ep_profits))
+                    avg_p    = sum(self.ep_profits[-window:]) / window
+                    avg_ls   = (sum(self.ep_load_stds[-window:]) / window
+                                if self.ep_load_stds else float("nan"))
+                    print(
+                        f"  {self.ep_count:>6}  {steps:>8,}  "
+                        f"{profit:>10.2f}  {load_std:>10.2f}  "
+                        f"{arch:>5}  {speed:>7.1f}/s"
+                        f"  (avg10: profit={avg_p:.2f} load={avg_ls:.2f})"
+                    )
+        return True
+
+    def _on_training_end(self) -> None:
+        print("-" * 70)
+        if self.ep_profits:
+            valid = [p for p in self.ep_profits if not (p != p)]  # 排除 nan
+            if valid:
+                window = min(10, len(valid))
+                print(f"  训练结束 │ 共 {self.ep_count} 个 episode")
+                print(f"  最终收益 (last {window} ep avg): "
+                      f"{sum(valid[-window:]) / window:.2f}")
+                print(f"  全程最大收益: {max(valid):.2f}")
+                print(f"  全程最小收益: {min(valid):.2f}")
+            else:
+                print(f"  训练结束 │ 共 {self.ep_count} 个 episode，未能读取到收益数据")
+        print("=" * 70 + "\n")
 
 
 def main():
@@ -58,7 +168,24 @@ def main():
     print(f"训练总步数: {TOTAL_TIMESTEPS:,}")
 
     train_env = DummyVecEnv([make_train_env for _ in range(N_ENVS)])
-    eval_env  = DummyVecEnv([make_eval_env])
+    # VecNormalize：对观测和奖励归一化，缓解 Critic 拟合困难（explained_variance 极差）
+    train_env = VecNormalize(
+        train_env,
+        norm_obs=True,
+        norm_reward=True,
+        clip_obs=10.0,
+        clip_reward=10.0,
+        gamma=GAMMA,
+    )
+
+    eval_env = DummyVecEnv([make_eval_env])
+    eval_env = VecNormalize(
+        eval_env,
+        norm_obs=True,
+        norm_reward=False,   # 评估时不归一化奖励，保留真实值
+        clip_obs=10.0,
+        training=False,      # 评估环境不更新归一化统计
+    )
 
     model = PPO(
         policy          = "MlpPolicy",
@@ -71,9 +198,14 @@ def main():
         gamma           = GAMMA,
         gae_lambda      = GAE_LAMBDA,
         ent_coef        = ENT_COEF,
+        vf_coef         = VF_COEF,
+        max_grad_norm   = MAX_GRAD_NORM,
         verbose         = 1,
         tensorboard_log = LOG_DIR,
-        policy_kwargs   = dict(net_arch=[128, 128]),
+        # pi/vf 分离网络：给 Critic 更大容量以改善 explained_variance
+        policy_kwargs   = dict(
+            net_arch=dict(pi=[128, 128], vf=[256, 256, 256])
+        ),
     )
 
     # 回调：每 50k 步评估一次，同时保存检查点
@@ -91,13 +223,19 @@ def main():
         save_path  = MODEL_DIR,
         name_prefix= "ppo_alns_ckpt",
     )
-    callbacks = CallbackList([eval_callback, checkpoint_callback])
+    progress_callback = TrainingProgressCallback(print_freq=1, verbose=0)
+    callbacks = CallbackList([eval_callback, checkpoint_callback, progress_callback])
 
     model.learn(
         total_timesteps  = TOTAL_TIMESTEPS,
         callback         = callbacks,
-        progress_bar     = True,
+        progress_bar     = False,
     )
+
+    # 保存 VecNormalize 归一化统计（推理时需要加载）
+    vec_norm_path = os.path.join(MODEL_DIR, "vec_normalize.pkl")
+    train_env.save(vec_norm_path)
+    print(f"VecNormalize 统计已保存: {vec_norm_path}")
 
     model.save(FINAL_MODEL_PATH)
     print(f"\n✅ 训练完成，模型已保存至: {FINAL_MODEL_PATH}.zip")
