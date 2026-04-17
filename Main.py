@@ -697,6 +697,17 @@ class MOALNSOptimizer:
                     st.window.occupied_intervals.remove(interval)
             bank.append(st.demand_task)
 
+        # 若 bank 为空（初始解为空或破坏算子未找到任何任务），
+        # 从所有未调度任务中随机选取一批加入 bank，
+        # 否则修复算子永远无事可做，收益永远为 0。
+        if not bank:
+            all_tasks_flat = [task for ship in self.all_ships for task in ship.tasks]
+            scheduled_ids  = set(current_sol.task_id_to_scheduled.keys())
+            unscheduled    = [t for t in all_tasks_flat if t.task_id not in scheduled_ids]
+            if unscheduled:
+                fill_count = self.rng.randint(min_remove, min(max_remove, len(unscheduled)))
+                bank = self.rng.sample(unscheduled, fill_count)
+
         # 修复
         self.repair_ops[ri].repair(
             current_sol, bank, self.satellites, self.successor_map, self.rng)
