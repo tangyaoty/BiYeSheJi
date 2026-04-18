@@ -150,14 +150,18 @@ class TrainingProgressCallback(BaseCallback):
     def _on_training_end(self) -> None:
         print("-" * 70)
         if self.ep_profits:
-            valid = [p for p in self.ep_profits if not (p != p)]  # 排除 nan
-            if valid:
-                window = min(10, len(valid))
+            valid_p  = [p for p in self.ep_profits   if not (p != p)]
+            valid_ls = [s for s in self.ep_load_stds if not (s != s)]
+            if valid_p:
+                window = min(10, len(valid_p))
+                avg_ls = (sum(valid_ls[-window:]) / window) if valid_ls else float('nan')
                 print(f"  训练结束 │ 共 {self.ep_count} 个 episode")
-                print(f"  最终收益 (last {window} ep avg): "
-                      f"{sum(valid[-window:]) / window:.2f}")
-                print(f"  全程最大收益: {max(valid):.2f}")
-                print(f"  全程最小收益: {min(valid):.2f}")
+                print(f"  最终收益     (last {window} ep avg): {sum(valid_p[-window:]) / window:.2f}")
+                print(f"  最终负载标准差(last {window} ep avg): {avg_ls:.2f}")
+                print(f"  全程最大收益: {max(valid_p):.2f}")
+                print(f"  全程最小收益: {min(valid_p):.2f}")
+                if valid_ls:
+                    print(f"  全程最小负载标准差: {min(valid_ls):.2f}")
             else:
                 print(f"  训练结束 │ 共 {self.ep_count} 个 episode，未能读取到收益数据")
         print("=" * 70 + "\n")

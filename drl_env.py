@@ -108,7 +108,7 @@ class ALNSEnv(gym.Env):
         from 卫星和窗口 import generate_satellites
         from 船和任务 import generate_ships_and_tasks
         from Main import MOALNSOptimizer, initial_solution
-        from Model import Solution as EmptySol
+        from Model import Solution as EmptySol, ConstraintChecker
 
         # 选择场景
         if options and "scene_name" in options:
@@ -135,8 +135,67 @@ class ALNSEnv(gym.Env):
         # 构造卫星（使用本场景时间窗）
         satellites = generate_satellites(12, base_dir=scene_dir)
 
-        # 初始解：空解（让 ALNS 从零开始调度）
+        # 初始解：与 Main.py initial_solution 完全一致的三阶段贪心
+        # 关键：必须 逐船逐任务 按 ship.tasks 自然顺序（TRACK_1→TRACK_2→…）处理，
+        # 不能先 sort（GreedyProfitRepair 的 sort 会把 TRACK 链打乱，导致后续任务
+        # 因依赖未满足被单遍跳过后永远不再检查，丢失大量 TRACK 收益）。
+        from Model import TaskType, compute_track_profit
+        from Main import insert_task_to_window
         initial_sol = EmptySol()
+        for phase_type in (TaskType.SEEK, TaskType.IDENTIFY, TaskType.TRACK):
+            for ship in ships:
+                for task in ship.tasks:
+                    if task.task_type != phase_type:
+                        continue
+                    # 依赖检查
+                    if not all(dep.task_id in initial_sol.task_id_to_scheduled
+                               for dep in task.dependency_list):
+                        continue
+                    # 计算时间窗
+                    earliest = 0.0
+                    latest   = self.plan_duration - task.duration
+                    L        = None
+                    if phase_type == TaskType.IDENTIFY:
+                        dep_end  = initial_sol.task_id_to_scheduled[task.dependency_list[0].task_id].end_time
+                        earliest = max(earliest, dep_end)
+                    elif phase_type == TaskType.TRACK:
+                        dep_st   = initial_sol.task_id_to_scheduled[task.dependency_list[0].task_id]
+                        L        = dep_st.start_time + task.min_interval
+                        earliest = max(earliest, dep_st.end_time)
+                    if earliest > latest:
+                        continue
+                    task.earliest_start = earliest
+                    task.latest_start   = latest
+                    # 在所有卫星找最早可行窗口
+                    best_start      = float('inf')
+                    best_sat_window = None
+                    for sat in satellites:
+                        cand_wins = ConstraintChecker.filter_by_window_type(task, sat.windows)
+                        for window in cand_wins:
+                            for free_s, free_e in window.get_free_intervals(
+                                    earliest, min(window.end_time, latest + task.duration)):
+                                if free_e - free_s < task.duration:
+                                    continue
+                                ps = max(free_s, earliest)
+                                if ps + task.duration > free_e or ps > latest:
+                                    continue
+                                if not ConstraintChecker.check_c3_dependency(task, ps, initial_sol):
+                                    continue
+                                if not ConstraintChecker.check_c1_track_window(task, ps, initial_sol):
+                                    continue
+                                if not ConstraintChecker.check_c5_no_overlap(sat, ps, ps + task.duration):
+                                    continue
+                                if not ConstraintChecker.check_c2_orbit_energy(sat, task, ps):
+                                    continue
+                                if ps < best_start:
+                                    best_start      = ps
+                                    best_sat_window = (sat, window)
+                                break
+                    if best_sat_window is not None:
+                        sat, window = best_sat_window
+                        st = insert_task_to_window(task, window, confirmed_start=best_start, L=L)
+                        sat.add_scheduled_task(st)
+                        initial_sol.add_task(sat.sat_id, st)
 
         # 初始化优化器
         self._optimizer = MOALNSOptimizer(
@@ -156,7 +215,8 @@ class ALNSEnv(gym.Env):
         ctx = self._optimizer._step_context
         self._prev_objs      = list(ctx["current_objs"])
         self._prev_load_std  = self._load_std(self._optimizer)
-        self._init_profit    = max(-ctx["current_objs"][0], 1.0)
+        # 以贪心初始解收益作为归一化基准（至少为 1.0 防止除零）
+        self._init_profit    = max(-ctx["current_objs"][0], 100.0)
 
         state = np.array(self._optimizer.get_state_vector(), dtype=np.float32)
         info  = {"scene": scene_name, "seed": py_seed}
