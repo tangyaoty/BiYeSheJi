@@ -11,8 +11,8 @@ from gymnasium import spaces
 
 # ── 场景与数据路径 ────────────────────────────────────────────
 SCENE_BASE   = r"D:\desktop\data\多场景数据"
-TRAIN_SCENES = [f"场景{i}" for i in range(1, 12)]    # 1-11
-TEST_SCENES  = [f"场景{i}" for i in range(12, 14)]   # 12-13
+TRAIN_SCENES = [f"场景{i}" for i in range(3, 16)]    # 3-15
+TEST_SCENES  = [f"场景{i}" for i in range(1, 3)]     # 1-2
 TEST_SEEDS   = [0, 1, 2]
 SHIP_CSV     = r"D:\desktop\data\全球\100艘船的航迹\ShipTraj.csv"
 

@@ -1,8 +1,9 @@
 """
 drl_train.py — 使用 PPO (stable-baselines3) 训练 ALNS 算子选择策略
 
-训练场景：场景 1-13，每个 episode 随机抽取一个场景和随机种子。
-模型保存至 D:\desktop\毕设\BiYeSheJi\drl_models\ppo_alns
+训练场景：场景 3-15，每个 episode 随机抽取一个场景和随机种子。
+测试场景：场景 1-2。
+模型保存至 D:\\desktop\\BiYeSheJi\\drl_models\\ppo_alns
 """
 import os
 import sys
@@ -76,6 +77,10 @@ class TrainingProgressCallback(BaseCallback):
         self._env_profit:   dict = {}
         self._env_load_std: dict = {}
         self._env_arch:     dict = {}
+        # 算子选择统计
+        self.action_counts_total = [0] * 9   # 全程累计
+        self.ep_action_counts: list = []     # 每个 episode 的选择次数（长度 9）
+        self._cur_ep_actions = [0] * 9       # 当前 episode 中间计数器
 
     def _on_training_start(self) -> None:
         self._t_start    = time.time()
@@ -90,6 +95,14 @@ class TrainingProgressCallback(BaseCallback):
     def _on_step(self) -> bool:
         infos  = self.locals.get("infos", [])
         dones  = self.locals.get("dones", [])
+
+        # 统计本步选择的动作
+        actions = self.locals.get("actions", [])
+        for act in actions:
+            idx = int(act)
+            if 0 <= idx < 9:
+                self.action_counts_total[idx] += 1
+                self._cur_ep_actions[idx]     += 1
 
         for i, info in enumerate(infos):
             # 每步都更新当前 episode 的最新指标（覆盖写）
@@ -117,6 +130,10 @@ class TrainingProgressCallback(BaseCallback):
 
                 self.ep_profits.append(profit)
                 self.ep_load_stds.append(load_std)
+
+                # 算子选择记录
+                self.ep_action_counts.append(list(self._cur_ep_actions))
+                self._cur_ep_actions = [0] * 9
 
                 # 写入 TensorBoard
                 self.logger.record("episode/profit",       profit)
@@ -243,6 +260,16 @@ def main():
 
     model.save(FINAL_MODEL_PATH)
     print(f"\n✅ 训练完成，模型已保存至: {FINAL_MODEL_PATH}.zip")
+
+    # ── 生成训练过程可视化图 ──────────────────────────────────
+    from drl_visualize import save_training_plots, VIZ_DIR
+    save_training_plots(
+        ep_profits          = progress_callback.ep_profits,
+        ep_load_stds        = progress_callback.ep_load_stds,
+        action_counts_total = progress_callback.action_counts_total,
+        ep_action_counts    = progress_callback.ep_action_counts,
+        save_dir            = VIZ_DIR,
+    )
 
 
 if __name__ == "__main__":
