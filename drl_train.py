@@ -262,7 +262,7 @@ def main():
     print(f"\n✅ 训练完成，模型已保存至: {FINAL_MODEL_PATH}.zip")
 
     # ── 生成训练过程可视化图 ──────────────────────────────────
-    from drl_visualize import save_training_plots, VIZ_DIR
+    from drl_visualize import save_training_plots, plot_all_scenes_eval, VIZ_DIR
     save_training_plots(
         ep_profits          = progress_callback.ep_profits,
         ep_load_stds        = progress_callback.ep_load_stds,
@@ -270,6 +270,41 @@ def main():
         ep_action_counts    = progress_callback.ep_action_counts,
         save_dir            = VIZ_DIR,
     )
+
+    # ── 在全部 13 个场景上各测一次，生成分场景平均收益图 ─────
+    _eval_all_scenes(model, VIZ_DIR)
+
+
+def _eval_all_scenes(model, save_dir):
+    """训练结束后在全部 13 个场景上各跑一次 PPO 推理，绘制图12。"""
+    from drl_env import ALNSEnv, TRAIN_SCENES, TEST_SCENES
+    from drl_visualize import plot_all_scenes_eval
+    import random as _random
+
+    all_scenes   = TEST_SCENES + TRAIN_SCENES   # 共 15 个场景
+    scene_profits = {}
+
+    print("\n📊 训练后全场景评估（各跑1次）...")
+    eval_env = ALNSEnv(mode="test", max_iterations=MAX_ITER_PER_EP)
+    for scene in all_scenes:
+        seed = 0
+        obs, _ = eval_env.reset(seed=seed, options={"scene_name": scene})
+        done = False
+        while not done:
+            action, _ = model.predict(obs, deterministic=True)
+            obs, _, done, _, info = eval_env.step(int(action))
+        best = eval_env._optimizer.archive.best_by_obj1()
+        profit = -best[1][0] if best else 0.0
+        scene_profits[scene] = profit
+        print(f"  {scene}: {profit:.1f}")
+    eval_env.close()
+
+    plot_all_scenes_eval(
+        scene_profits = scene_profits,
+        title         = 'PPO 在全部 15 个场景上的收益（训练后评估）',
+        save_dir      = save_dir,
+    )
+    print("✅ 图12 已生成")
 
 
 if __name__ == "__main__":

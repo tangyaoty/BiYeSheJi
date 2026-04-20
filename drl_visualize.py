@@ -202,7 +202,7 @@ def plot_profit_boxplot(ep_profits: List[float], n_phases: int = 5,
         groups.append(ep_profits[start:end])
         labels.append(f'阶段{i + 1}\nep{start + 1}-{end}')
 
-    fig, ax = plt.subplots(figsize=(10, 5))
+    fig, ax = plt.subplots(figsize=(10, 6))
     bp = ax.boxplot(groups, patch_artist=True, notch=False,
                     medianprops=dict(color='red', linewidth=2))
     colors = plt.cm.Blues(np.linspace(0.3, 0.85, n_phases))
@@ -213,6 +213,14 @@ def plot_profit_boxplot(ep_profits: List[float], n_phases: int = 5,
     for i, (g, med) in enumerate(zip(groups, [np.median(g) for g in groups])):
         ax.text(i + 1, med, f'{med:.0f}', ha='center', va='bottom', fontsize=8, color='red')
 
+    # 自适应 y 轴范围，避免数据挤在顶部
+    all_vals = [v for g in groups for v in g]
+    if all_vals:
+        data_min = min(all_vals)
+        data_max = max(all_vals)
+        margin   = (data_max - data_min) * 0.15 if data_max > data_min else abs(data_max) * 0.1 + 1
+        ax.set_ylim(max(0, data_min - margin), data_max + margin)
+
     ax.set_xticks(range(1, n_phases + 1))
     ax.set_xticklabels(labels, fontsize=9)
     ax.set_ylabel('收益', fontsize=11, fontweight='bold')
@@ -221,6 +229,108 @@ def plot_profit_boxplot(ep_profits: List[float], n_phases: int = 5,
     plt.tight_layout()
 
     path = os.path.join(save_dir, '04_训练各阶段收益分布箱线图.png')
+    plt.savefig(path, dpi=200, bbox_inches='tight')
+    print(f'  → 已保存: {path}')
+    plt.close()
+
+
+# ══════════════════════════════════════════════════════════════════
+#  11. 每个 episode 原始收益折线图（突出每条数据）
+# ══════════════════════════════════════════════════════════════════
+def plot_raw_profit_per_episode(ep_profits: List[float], save_dir: str = VIZ_DIR):
+    """
+    用散点 + 折线图展示每个 episode 的原始（未平滑）收益，
+    颜色按收益高低渐变，方便直观看出收益分布密度和极端值。
+    """
+    save_dir = save_dir or VIZ_DIR
+    os.makedirs(save_dir, exist_ok=True)
+
+    n   = len(ep_profits)
+    eps = list(range(1, n + 1))
+    arr = np.array(ep_profits, dtype=float)
+
+    # 颜色映射：低收益→蓝，高收益→红
+    norm   = plt.Normalize(arr.min(), arr.max())
+    cmap   = plt.cm.RdYlGn
+    colors = cmap(norm(arr))
+
+    fig, ax = plt.subplots(figsize=(14, 5))
+    ax.plot(eps, arr, color='#BBBBBB', linewidth=0.5, zorder=1)          # 连接线
+    sc = ax.scatter(eps, arr, c=arr, cmap=cmap, s=12, zorder=2,
+                    norm=norm, alpha=0.85)
+    plt.colorbar(sc, ax=ax, label='收益值')
+
+    # 标记最高点
+    peak_ep = int(arr.argmax()) + 1
+    peak_v  = arr.max()
+    ax.annotate(f'最高 {peak_v:.0f}\n(ep {peak_ep})',
+                xy=(peak_ep, peak_v), xytext=(peak_ep + max(1, n // 20), peak_v),
+                arrowprops=dict(arrowstyle='->', color='red'),
+                fontsize=8, color='red')
+
+    ax.set_xlabel('Episode', fontsize=11, fontweight='bold')
+    ax.set_ylabel('原始收益', fontsize=11, fontweight='bold')
+    ax.set_title('训练过程 ── 每个 Episode 原始收益', fontsize=13, fontweight='bold')
+    ax.grid(alpha=0.25, linestyle='--')
+    plt.tight_layout()
+
+    path = os.path.join(save_dir, '11_每Episode原始收益.png')
+    plt.savefig(path, dpi=200, bbox_inches='tight')
+    print(f'  → 已保存: {path}')
+    plt.close()
+
+
+# ══════════════════════════════════════════════════════════════════
+#  12. 全部 13 个场景分别测试的平均收益柱状图
+# ══════════════════════════════════════════════════════════════════
+def plot_all_scenes_eval(scene_profits: Dict[str, float],
+                         scene_stds: Optional[Dict[str, float]] = None,
+                         title: str = 'PPO 在全部场景上的平均收益',
+                         save_dir: str = VIZ_DIR):
+    """
+    scene_profits: {'场景1': mean_profit, '场景2': ..., ...}，共 13 个场景
+    scene_stds   : 可选，对应标准差，不传则不绘制误差棒
+    """
+    save_dir = save_dir or VIZ_DIR
+    os.makedirs(save_dir, exist_ok=True)
+
+    scenes = sorted(scene_profits.keys(),
+                    key=lambda s: int(''.join(filter(str.isdigit, s)) or '0'))
+    means  = [scene_profits[s] for s in scenes]
+    stds   = [scene_stds.get(s, 0) for s in scenes] if scene_stds else None
+    overall_mean = float(np.mean(means))
+
+    # 颜色：高于均值→绿，低于均值→橙
+    bar_colors = ['#4CAF50' if m >= overall_mean else '#FF9800' for m in means]
+
+    fig, ax = plt.subplots(figsize=(max(10, len(scenes) * 0.9), 6))
+    x = np.arange(len(scenes))
+    bars = ax.bar(x, means, yerr=stds, color=bar_colors, alpha=0.85,
+                  width=0.65, capsize=5, edgecolor='white', linewidth=0.8)
+
+    # 数值标注
+    for xi, (bar, m) in enumerate(zip(bars, means)):
+        err = stds[xi] if stds else 0
+        ax.text(xi, m + err + max(overall_mean * 0.01, 5),
+                f'{m:.0f}', ha='center', va='bottom', fontsize=9, fontweight='bold')
+
+    # 全场景均值水平线
+    ax.axhline(overall_mean, color='#E53935', linestyle='--', linewidth=1.5,
+               label=f'全场景均值 = {overall_mean:.1f}')
+
+    # y 轴自适应
+    all_tops = [m + (stds[i] if stds else 0) for i, m in enumerate(means)]
+    ax.set_ylim(max(0, min(means) * 0.92), max(all_tops) * 1.08)
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(scenes, fontsize=10, rotation=15, ha='right')
+    ax.set_ylabel('平均收益', fontsize=11, fontweight='bold')
+    ax.set_title(title, fontsize=13, fontweight='bold')
+    ax.legend(fontsize=9)
+    ax.grid(axis='y', alpha=0.3, linestyle='--')
+    plt.tight_layout()
+
+    path = os.path.join(save_dir, '12_全场景分别测试平均收益.png')
     plt.savefig(path, dpi=200, bbox_inches='tight')
     print(f'  → 已保存: {path}')
     plt.close()
@@ -497,6 +607,7 @@ def save_training_plots(ep_profits: List[float],
     if ep_profits:
         plot_training_curves(ep_profits, ep_load_stds, save_dir)
         plot_profit_improvement(ep_profits, save_dir)
+        plot_raw_profit_per_episode(ep_profits, save_dir)
         plot_profit_boxplot(ep_profits, save_dir=save_dir)
     if action_counts_total:
         plot_action_heatmap(action_counts_total, save_dir)
