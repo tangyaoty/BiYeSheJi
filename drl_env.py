@@ -302,8 +302,9 @@ class ALNSEnv(gym.Env):
         )
 
         ctx = self._optimizer._step_context
-        self._prev_objs   = list(ctx["current_objs"])
-        self._init_profit = max(-ctx["current_objs"][0], 100.0)
+        self._prev_objs     = list(ctx["current_objs"])
+        self._prev_load_std = self._load_std()
+        self._init_profit   = max(-ctx["current_objs"][0], 100.0)
         self._horizon_iters = 0
 
     # ── step ─────────────────────────────────────────────────
@@ -321,14 +322,20 @@ class ALNSEnv(gym.Env):
         cur_profit  = -cur_objs[0]
         prev_profit = -self._prev_objs[0]
 
-        # 奖励：纯收益变化（去掉负载项，避免多目标信号抵消）
-        reward = (cur_profit - prev_profit) / max(1.0, prev_profit)
-        self._prev_objs = list(cur_objs)
+        # 奖励：收益变化放大100倍（主）+ 负载改善项
+        cur_load_std  = self._load_std()
+        profit_change = cur_profit - prev_profit
+        delta_profit  = profit_change / max(1.0, abs(prev_profit)) * 100.0   # 放大100倍
+        delta_load    = self._prev_load_std - cur_load_std   # 负载下降为正
+        reward = self.w_profit * delta_profit + self.w_load * delta_load / max(RHC_TOTAL_DURATION, 1.0)
+        self._prev_objs     = list(cur_objs)
+        self._prev_load_std = cur_load_std
 
         done = False
 
         # ── 时域边界：提交任务 + 事件处理 + 推进时间轴 ─────────
         if self._horizon_iters >= self.iters_per_horizon:
+            reward += 1.0   # 时域完成小奖励，鼓励完整走完每个时域
             from RHC_Main import commit_tasks_in_execution_window
 
             exec_end = min(self.t_current + RHC_EXEC_STEP, RHC_TOTAL_DURATION)
@@ -374,6 +381,7 @@ class ALNSEnv(gym.Env):
         info  = {
             "iter":         ctx["total_iter"],
             "profit":       cur_profit,
+            "load_std":     cur_load_std,
             "archive_size": self._optimizer.archive.size(),
             "t_current":    self.t_current,
             "committed":    len(self.committed_task_ids),

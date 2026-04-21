@@ -24,7 +24,7 @@ from drl_env import ALNSEnv, TEST_SCENES, TEST_SEEDS, SCENE_BASE, SHIP_CSV
 # ── 超参 ──────────────────────────────────────────────────────
 TOTAL_TIMESTEPS   = 200000
 N_ENVS            = 1          # 单进程（ALNS 内部已多线程），改为 >1 需 SubprocVecEnv
-MAX_ITER_PER_EP   = 150   # 每个3h时域的ALNS迭代次数，全集=24×300=7200步
+MAX_ITER_PER_EP   = 100   # 每个3h时域的ALNS迭代次数，全集=24×100=7200步
 N_STEPS           = 4096       # PPO rollout 长度（加大提高样本效率）
 BATCH_SIZE        = 512        # 需整除 N_STEPS*N_ENVS
 N_EPOCHS          = 10
