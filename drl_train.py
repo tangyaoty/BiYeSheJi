@@ -24,16 +24,16 @@ from drl_env import ALNSEnv, TEST_SCENES, TEST_SEEDS, SCENE_BASE, SHIP_CSV
 # ── 超参 ──────────────────────────────────────────────────────
 TOTAL_TIMESTEPS   = 200000
 N_ENVS            = 1          # 单进程（ALNS 内部已多线程），改为 >1 需 SubprocVecEnv
-MAX_ITER_PER_EP   = 2000
-N_STEPS           = 2048       # PPO rollout 长度
-BATCH_SIZE        = 256
+MAX_ITER_PER_EP   = 150   # 每个3h时域的ALNS迭代次数，全集=24×300=7200步
+N_STEPS           = 4096       # PPO rollout 长度（加大提高样本效率）
+BATCH_SIZE        = 512        # 需整除 N_STEPS*N_ENVS
 N_EPOCHS          = 10
 LEARNING_RATE     = 3e-4
 CLIP_RANGE        = 0.2
 GAMMA             = 0.99
 GAE_LAMBDA        = 0.95
-ENT_COEF          = 0.01       # 鼓励探索
-VF_COEF           = 0.5        # 值函数损失权重（默认0.5）
+ENT_COEF          = 0.07       # 提高熵系数，促进动作探索（原0.01太小）
+VF_COEF           = 0.2        # 降低值函数权重，防止Critic主导更新（原0.5）
 MAX_GRAD_NORM     = 0.5        # 梯度裁剪
 
 MODEL_DIR  = r"D:\desktop\毕设\BiYeSheJi\drl_models"
@@ -46,14 +46,14 @@ BEST_MODEL_PATH  = os.path.join(MODEL_DIR, "ppo_alns_best")
 
 
 def make_train_env():
-    env = ALNSEnv(mode="train", max_iterations=MAX_ITER_PER_EP)
+    env = ALNSEnv(mode="train", iters_per_horizon=MAX_ITER_PER_EP)
     env = Monitor(env, LOG_DIR)
     return env
 
 
 def make_eval_env():
     """评估环境：固定圶14，种嬅0"""
-    env = ALNSEnv(mode="test", max_iterations=MAX_ITER_PER_EP)
+    env = ALNSEnv(mode="test", iters_per_horizon=MAX_ITER_PER_EP)
     env = Monitor(env)
     return env
 
@@ -285,7 +285,7 @@ def _eval_all_scenes(model, save_dir):
     scene_profits = {}
 
     print("\n📊 训练后全场景评估（各跑1次）...")
-    eval_env = ALNSEnv(mode="test", max_iterations=MAX_ITER_PER_EP)
+    eval_env = ALNSEnv(mode="test", iters_per_horizon=MAX_ITER_PER_EP)
     for scene in all_scenes:
         seed = 0
         obs, _ = eval_env.reset(seed=seed, options={"scene_name": scene})
