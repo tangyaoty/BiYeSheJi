@@ -114,6 +114,7 @@ class ALNSEnv(gym.Env):
         self._prev_objs        = None
         self._prev_load_std    = 0.0
         self._init_profit      = 100.0
+        self._init_load_std    = 0.0
         self._scene_name: Optional[str] = None
 
         # RHC 状态
@@ -215,6 +216,9 @@ class ALNSEnv(gym.Env):
 
         # ── 初始化第一个时域 ──────────────────────────────────
         self._setup_horizon(py_seed)
+        # episode 初始参考收益（只设置一次，后续各时域不再覆盖）
+        self._init_profit   = max(-self._optimizer._step_context["current_objs"][0], 100.0)
+        self._init_load_std = self._load_std()   # 记录初始负载标准差供奖励参考
 
         state = np.array(self._optimizer.get_state_vector(), dtype=np.float32)
         n_emerg = sum(1 for t, _ in self._pending_events if t == "emergency")
@@ -304,7 +308,7 @@ class ALNSEnv(gym.Env):
         ctx = self._optimizer._step_context
         self._prev_objs     = list(ctx["current_objs"])
         self._prev_load_std = self._load_std()
-        self._init_profit   = max(-ctx["current_objs"][0], 100.0)
+        # 注意：_init_profit 是 episode 级别变量，仅在 reset() 中设置，此处不覆盖
         self._horizon_iters = 0
 
     # ── step ─────────────────────────────────────────────────
@@ -322,12 +326,9 @@ class ALNSEnv(gym.Env):
         cur_profit  = -cur_objs[0]
         prev_profit = -self._prev_objs[0]
 
-        # 奖励：收益变化放大100倍（主）+ 负载改善项
+        # 奖励：每步不给信号，仅记录状态变化，主要奖励在时域边界给出
         cur_load_std  = self._load_std()
-        profit_change = cur_profit - prev_profit
-        delta_profit  = profit_change / max(1.0, abs(prev_profit)) * 100.0   # 放大100倍
-        delta_load    = self._prev_load_std - cur_load_std   # 负载下降为正
-        reward = self.w_profit * delta_profit + self.w_load * delta_load / max(RHC_TOTAL_DURATION, 1.0)
+        reward = 0.0
         self._prev_objs     = list(cur_objs)
         self._prev_load_std = cur_load_std
 
@@ -335,7 +336,16 @@ class ALNSEnv(gym.Env):
 
         # ── 时域边界：提交任务 + 事件处理 + 推进时间轴 ─────────
         if self._horizon_iters >= self.iters_per_horizon:
-            reward += 1.0   # 时域完成小奖励，鼓励完整走完每个时域
+            # 时域奖励：档案最优收益相对于 episode 初始收益的累积优势
+            # 使用累积优势而非增量，使奖励与 episode 全局质量挂钩
+            best_entry_now = self._optimizer.archive.best_by_obj1()
+            horizon_best_p = (-best_entry_now[1][0]) if best_entry_now else cur_profit
+            # 相对于 episode 初始收益的提升率，乘以系数使量级适中
+            relative_gain = (horizon_best_p - self._init_profit) / max(1.0, self._init_profit)
+            reward = self.w_profit * relative_gain * 10.0
+            # 负载改善额外加成（相对量）
+            load_gain = (self._init_load_std - cur_load_std) / max(1.0, self._init_load_std)
+            reward += self.w_load * load_gain
             from RHC_Main import commit_tasks_in_execution_window
 
             exec_end = min(self.t_current + RHC_EXEC_STEP, RHC_TOTAL_DURATION)
@@ -371,9 +381,17 @@ class ALNSEnv(gym.Env):
 
             if self.t_current >= RHC_TOTAL_DURATION:
                 done = True
-                # ── episode 终止奖励：全天提交收益 / 初始参考收益 ──
+                # ── episode 终止奖励：全天提交收益相对于初始收益的提升率 ──
                 final_p = self.committed_solution.total_profit
-                reward += self.w_terminal * final_p / max(1.0, self._init_profit)
+                if final_p <= 0:
+                    # 异常保护：episode 崩溃时给予惩罚而非0奖励，便于诊断
+                    print(f"[WARN] episode 崩溃：场景={self._scene_name}, "
+                          f"committed任务数={len(self.committed_task_ids)}, "
+                          f"t_current={self.t_current:.0f}")
+                    reward += -5.0
+                else:
+                    terminal_gain = (final_p - self._init_profit) / max(1.0, self._init_profit)
+                    reward += self.w_terminal * terminal_gain
             else:
                 self._setup_horizon(seed=0)
 

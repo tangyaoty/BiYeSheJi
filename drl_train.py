@@ -24,7 +24,7 @@ from drl_env import ALNSEnv, TEST_SCENES, TEST_SEEDS, SCENE_BASE, SHIP_CSV
 # ── 超参 ──────────────────────────────────────────────────────
 TOTAL_TIMESTEPS   = 200000
 N_ENVS            = 1          # 单进程（ALNS 内部已多线程），改为 >1 需 SubprocVecEnv
-MAX_ITER_PER_EP   = 100   # 每个3h时域的ALNS迭代次数，全集=24×100=7200步
+MAX_ITER_PER_EP   = 50   # 每个3h时域的ALNS迭代次数，全集=24×100=7200步
 N_STEPS           = 4096       # PPO rollout 长度（加大提高样本效率）
 BATCH_SIZE        = 512        # 需整除 N_STEPS*N_ENVS
 N_EPOCHS          = 10
@@ -279,25 +279,37 @@ def _eval_all_scenes(model, save_dir):
     """训练结束后在全部 13 个场景上各跑一次 PPO 推理，绘制图12。"""
     from drl_env import ALNSEnv, TRAIN_SCENES, TEST_SCENES
     from drl_visualize import plot_all_scenes_eval
+    from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
     import random as _random
 
     all_scenes   = TEST_SCENES + TRAIN_SCENES   # 共 15 个场景
     scene_profits = {}
 
+    # 加载 VecNormalize 归一化统计，确保推理时观测与训练时一致
+    vec_norm_path = os.path.join(MODEL_DIR, "vec_normalize.pkl")
     print("\n📊 训练后全场景评估（各跑1次）...")
-    eval_env = ALNSEnv(mode="test", iters_per_horizon=MAX_ITER_PER_EP)
+    raw_env = DummyVecEnv([lambda: ALNSEnv(mode="test", iters_per_horizon=MAX_ITER_PER_EP)])
+    eval_env_vec = VecNormalize.load(vec_norm_path, raw_env)
+    eval_env_vec.training = False   # 冻结归一化统计，不再更新均值/方差
+    eval_env_vec.norm_reward = False
+
     for scene in all_scenes:
         seed = 0
-        obs, _ = eval_env.reset(seed=seed, options={"scene_name": scene})
+        obs = eval_env_vec.reset()
+        # 指定场景：通过底层 env 设置
+        eval_env_vec.env_method("reset", indices=[0], seed=seed, options={"scene_name": scene})
+        obs = eval_env_vec.reset()
         done = False
         while not done:
             action, _ = model.predict(obs, deterministic=True)
-            obs, _, done, _, info = eval_env.step(int(action))
-        best = eval_env._optimizer.archive.best_by_obj1()
+            obs, _, dones, infos = eval_env_vec.step(action)
+            done = dones[0]
+        inner_env = eval_env_vec.envs[0]
+        best = inner_env._optimizer.archive.best_by_obj1()
         profit = -best[1][0] if best else 0.0
         scene_profits[scene] = profit
-        print(f"  {scene}: {profit:.1f}")
-    eval_env.close()
+        print(f"  场景{scene}: {profit:.1f}")
+    eval_env_vec.close()
 
     plot_all_scenes_eval(
         scene_profits = scene_profits,
