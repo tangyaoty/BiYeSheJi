@@ -89,12 +89,16 @@ class ALNSEnv(gym.Env):
         reward_weights: Optional[dict] = None,
         num_emergency_events: int = 5,
         num_ship_turn_events: int = 5,
+        excluded_destroy_idx: Optional[int] = None,
+        excluded_repair_idx: Optional[int] = None,
     ):
         super().__init__()
         self.mode                 = mode
         self.iters_per_horizon    = iters_per_horizon
         self.num_emergency_events = num_emergency_events
         self.num_ship_turn_events = num_ship_turn_events
+        self.excluded_destroy_idx = excluded_destroy_idx
+        self.excluded_repair_idx  = excluded_repair_idx
 
         rw = reward_weights or {}
         self.w_profit   = rw.get("w_profit",   1.0)
@@ -103,10 +107,17 @@ class ALNSEnv(gym.Env):
 
         self.STATE_DIM = 33  # MOALNSOptimizer.STATE_DIM（直接写死，避免 import 时序问题）
 
+        # 根据排除的算子过滤 ACTION_MAP
+        self._action_map: List[Tuple[int, int]] = [
+            (d, r) for d, r in ACTION_MAP
+            if d != excluded_destroy_idx and r != excluded_repair_idx
+        ]
+        _n_actions = len(self._action_map)
+
         self.observation_space = spaces.Box(
             low=-np.inf, high=np.inf, shape=(self.STATE_DIM,), dtype=np.float32
         )
-        self.action_space = spaces.Discrete(N_ACTIONS)
+        self.action_space = spaces.Discrete(_n_actions)
 
         # 运行时对象（在 reset() 中初始化）
         self._optimizer        = None
@@ -304,6 +315,8 @@ class ALNSEnv(gym.Env):
             archive_max_size=50,
             random_seed=seed + int(self.t_current),
             frozen_tasks=frozen,
+            excluded_destroy_idx=self.excluded_destroy_idx,
+            excluded_repair_idx=self.excluded_repair_idx,
         )
         self._optimizer.init_step_context(
             initial_sol=h_sol,
@@ -323,7 +336,7 @@ class ALNSEnv(gym.Env):
 
     # ── step ─────────────────────────────────────────────────
     def step(self, action: int):
-        di, ri = ACTION_MAP[action]
+        di, ri = self._action_map[action]
 
         # 执行一次 ALNS 迭代
         step_reward, _ = self._optimizer.step_once(

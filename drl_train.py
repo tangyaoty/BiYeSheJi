@@ -337,32 +337,71 @@ class TrainingProgressCallback(BaseCallback):
             self._logger.close()
 
 
-def main():
+def main(
+    excluded_destroy_idx: int = None,
+    excluded_repair_idx: int = None,
+    model_dir: str = None,
+    log_dir: str = None,
+    exp_tag: str = "",
+):
+    _model_dir = model_dir or MODEL_DIR
+    _log_dir   = log_dir   or LOG_DIR
+    os.makedirs(_model_dir, exist_ok=True)
+    os.makedirs(_log_dir,   exist_ok=True)
+
+    _final_model_path = os.path.join(_model_dir, "ppo_alns")
+    _best_model_path  = os.path.join(_model_dir, "ppo_alns_best")
+
     print("=== PPO ALNS 算子选择训练 ===")
+    if exp_tag:
+        print(f"消融实验标签: {exp_tag}")
     print(f"训练总步数: {TOTAL_TIMESTEPS:,}")
 
     # 初始化实验数据记录器
     from drl_logger import ExperimentLogger, make_exp_name
     exp_config = {
-        "iters_per_horizon": MAX_ITER_PER_EP,
-        "horizon_len":       int(10800),   # RHC_HORIZON_LEN
-        "exec_step":         int(3600),    # RHC_EXEC_STEP
-        "total_timesteps":   TOTAL_TIMESTEPS,
-        "n_steps":           N_STEPS,
-        "batch_size":        BATCH_SIZE,
-        "n_epochs":          N_EPOCHS,
-        "learning_rate":     LEARNING_RATE,
-        "clip_range":        CLIP_RANGE,
-        "gamma":             GAMMA,
-        "gae_lambda":        GAE_LAMBDA,
-        "ent_coef":          ENT_COEF,
-        "vf_coef":           VF_COEF,
-        "train_scenes":      ["场景1", "场景2", "场景3"],
+        "iters_per_horizon":    MAX_ITER_PER_EP,
+        "horizon_len":          int(10800),
+        "exec_step":            int(3600),
+        "total_timesteps":      TOTAL_TIMESTEPS,
+        "n_steps":              N_STEPS,
+        "batch_size":           BATCH_SIZE,
+        "n_epochs":             N_EPOCHS,
+        "learning_rate":        LEARNING_RATE,
+        "clip_range":           CLIP_RANGE,
+        "gamma":                GAMMA,
+        "gae_lambda":           GAE_LAMBDA,
+        "ent_coef":             ENT_COEF,
+        "vf_coef":              VF_COEF,
+        "train_scenes":         ["场景1", "场景2", "场景3"],
+        "excluded_destroy_idx": excluded_destroy_idx,
+        "excluded_repair_idx":  excluded_repair_idx,
+        "ablation_tag":         exp_tag,
     }
-    exp_name   = make_exp_name(exp_config)
-    exp_logger = ExperimentLogger(exp_name, exp_config)
+    exp_name   = make_exp_name(exp_config) + (f"_{exp_tag}" if exp_tag else "")
+    exp_logger = ExperimentLogger(exp_name, exp_config, base_dir=_log_dir)
 
-    train_env = DummyVecEnv([make_train_env for _ in range(N_ENVS)])
+    def _make_train_env():
+        env = ALNSEnv(
+            mode="train",
+            iters_per_horizon=MAX_ITER_PER_EP,
+            excluded_destroy_idx=excluded_destroy_idx,
+            excluded_repair_idx=excluded_repair_idx,
+        )
+        env = Monitor(env, _log_dir)
+        return env
+
+    def _make_eval_env():
+        env = ALNSEnv(
+            mode="test",
+            iters_per_horizon=MAX_ITER_PER_EP,
+            excluded_destroy_idx=excluded_destroy_idx,
+            excluded_repair_idx=excluded_repair_idx,
+        )
+        env = Monitor(env)
+        return env
+
+    train_env = DummyVecEnv([_make_train_env for _ in range(N_ENVS)])
     # VecNormalize：对观测和奖励归一化，缓解 Critic 拟合困难（explained_variance 极差）
     train_env = VecNormalize(
         train_env,
@@ -373,7 +412,7 @@ def main():
         gamma=GAMMA,
     )
 
-    eval_env = DummyVecEnv([make_eval_env])
+    eval_env = DummyVecEnv([_make_eval_env])
     eval_env = VecNormalize(
         eval_env,
         norm_obs=True,
@@ -396,7 +435,7 @@ def main():
         vf_coef         = VF_COEF,
         max_grad_norm   = MAX_GRAD_NORM,
         verbose         = 1,
-        tensorboard_log = LOG_DIR,
+        tensorboard_log = _log_dir,
         # pi/vf 分离网络：给 Critic 更大容量以改善 explained_variance
         policy_kwargs   = dict(
             net_arch=dict(pi=[128, 128], vf=[256, 256, 256])
@@ -406,8 +445,8 @@ def main():
     # 回调：每 50k 步评估一次，同时保存检查点
     eval_callback = EvalCallback(
         eval_env,
-        best_model_save_path = BEST_MODEL_PATH,
-        log_path             = LOG_DIR,
+        best_model_save_path = _best_model_path,
+        log_path             = _log_dir,
         eval_freq            = max(50_000 // N_ENVS, 1),
         n_eval_episodes      = 2,
         deterministic        = True,
@@ -415,7 +454,7 @@ def main():
     )
     checkpoint_callback = CheckpointCallback(
         save_freq  = max(100_000 // N_ENVS, 1),
-        save_path  = MODEL_DIR,
+        save_path  = _model_dir,
         name_prefix= "ppo_alns_ckpt",
     )
     progress_callback = TrainingProgressCallback(print_freq=1, verbose=0, logger=exp_logger)
@@ -428,12 +467,12 @@ def main():
     )
 
     # 保存 VecNormalize 归一化统计（推理时需要加载）
-    vec_norm_path = os.path.join(MODEL_DIR, "vec_normalize.pkl")
+    vec_norm_path = os.path.join(_model_dir, "vec_normalize.pkl")
     train_env.save(vec_norm_path)
     print(f"VecNormalize 统计已保存: {vec_norm_path}")
 
-    model.save(FINAL_MODEL_PATH)
-    print(f"\n✅ 训练完成，模型已保存至: {FINAL_MODEL_PATH}.zip")
+    model.save(_final_model_path)
+    print(f"\n✅ 训练完成，模型已保存至: {_final_model_path}.zip")
 
     # ── 生成训练过程可视化图 ──────────────────────────────────
     from drl_visualize import save_training_plots, plot_all_scenes_eval, VIZ_DIR

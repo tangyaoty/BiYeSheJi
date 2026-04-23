@@ -130,9 +130,9 @@ class ExperimentLogger:
         "scene_name",
     ]
 
-    def __init__(self, exp_name: str, config: Dict[str, Any]):
+    def __init__(self, exp_name: str, config: Dict[str, Any], base_dir: str = None):
         self.exp_name = exp_name
-        self.exp_dir  = os.path.join(OUTPUT_BASE, exp_name)
+        self.exp_dir  = os.path.join(base_dir or OUTPUT_BASE, exp_name)
         os.makedirs(self.exp_dir, exist_ok=True)
 
         # ── 保存配置 ──────────────────────────────────────────

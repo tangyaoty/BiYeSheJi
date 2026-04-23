@@ -441,7 +441,10 @@ class MOALNSOptimizer:
                  random_seed: int = 42,
                  frozen_tasks: List[ScheduledTask] = None,
                  destroy_cls=None,
-                 repair_cls=None):
+                 repair_cls=None,
+                 excluded_destroy_idx: int = None,
+                 excluded_repair_idx: int = None,
+                 **kwargs):
         """
         destroy_cls: 若不为 None，则使用指定的单个破坏算子类（class），
                      并将其与指定的 repair_cls 单独配对（用于算子性能测试）。
@@ -462,16 +465,20 @@ class MOALNSOptimizer:
             self.destroy_ops = [destroy_cls()]
             self.repair_ops  = [repair_cls(self.satellites, plan_duration=self.plan_duration)]
         else:
-            self.destroy_ops = [
+            _all_destroy = [
                 IntervalDestroy(),
                 LoadBalanceDestroy(),
                 ShipClusterDestroy(),
             ]
-            self.repair_ops = [
+            _all_repair = [
                 GreedyProfitRepair(self.satellites, plan_duration=self.plan_duration),
                 RegretRepair(self.satellites, plan_duration=self.plan_duration),
                 EarliestCompletionRepair(self.satellites, plan_duration=self.plan_duration),
             ]
+            self.destroy_ops = [op for i, op in enumerate(_all_destroy)
+                                 if i != excluded_destroy_idx]
+            self.repair_ops  = [op for i, op in enumerate(_all_repair)
+                                 if i != excluded_repair_idx]
 
         # 算子权重和分数
         self.destroy_weights = [1.0] * len(self.destroy_ops)
