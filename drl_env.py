@@ -37,9 +37,9 @@ from gymnasium import spaces
 
 # ── 场景与数据路径 ────────────────────────────────────────────
 SCENE_BASE   = r"D:\desktop\data\多场景数据"
-TRAIN_SCENES = [f"场景{i}" for i in range(3, 57)]    # 3-56
-TEST_SCENES  = [f"场景{i}" for i in range(1, 3)]     # 1-2
-TEST_SEEDS   = [0, 1, 2]
+TRAIN_SCENES = [f"场景{i}" for i in range(1, 4)]    # 场景1、2、3，每 episode 随机抽取
+TEST_SCENES  = [f"场景{i}" for i in range(1, 4)]     # 场景1、2、3
+TEST_SEEDS   = list(range(0, 10001))                  # 0~10000 随机种子池
 SHIP_CSV     = r"D:\desktop\data\全球\100艘船的航迹\ShipTraj.csv"
 EMERGENCY_WINDOWS_FILE = r"D:\desktop\data\fixed_access_windows.txt"
 
@@ -101,8 +101,7 @@ class ALNSEnv(gym.Env):
         self.w_load     = rw.get("w_load",     0.3)
         self.w_terminal = rw.get("w_terminal", 10.0)
 
-        from Main import MOALNSOptimizer
-        self.STATE_DIM = MOALNSOptimizer.STATE_DIM
+        self.STATE_DIM = 33  # MOALNSOptimizer.STATE_DIM（直接写死，避免 import 时序问题）
 
         self.observation_space = spaces.Box(
             low=-np.inf, high=np.inf, shape=(self.STATE_DIM,), dtype=np.float32
@@ -115,6 +114,7 @@ class ALNSEnv(gym.Env):
         self._prev_load_std    = 0.0
         self._init_profit      = 100.0
         self._init_load_std    = 0.0
+        self._horizon_start_profit = 100.0
         self._scene_name: Optional[str] = None
 
         # RHC 状态
@@ -130,15 +130,19 @@ class ALNSEnv(gym.Env):
         self._successor_map: Dict      = {}
         self._total_tasks              = 0
         self._episode_event_profit     = 0.0
+        # 天级状态：一天结束后才重新生成全局数据
+        self._day_done             = True   # 初始时设为 True，触发首次全局初始化
+        self._day_seed             = 0
+        self._day_scene            = ""
+        self._day_final_profit     = 0.0    # 当天全天最终收益（第 24 个时域结束后计算）
+        self._day_final_load_std   = 0.0
 
     # ── reset ────────────────────────────────────────────────
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
         np_rng  = np.random.default_rng(seed)
-        py_seed = int(np_rng.integers(0, 2**31))
-
-        import sys
-        sys.path.insert(0, r"D:\desktop\毕设\BiYeSheJi")
+        # 训练时 seed=None，从 0~10000 中随机选取以保持可复现性范围
+        py_seed = int(np_rng.integers(0, 10001)) if seed is None else int(np_rng.integers(0, 2**31))
 
         from 卫星和窗口 import generate_satellites
         from 船和任务 import generate_ships_and_tasks
@@ -219,6 +223,8 @@ class ALNSEnv(gym.Env):
         # episode 初始参考收益（只设置一次，后续各时域不再覆盖）
         self._init_profit   = max(-self._optimizer._step_context["current_objs"][0], 100.0)
         self._init_load_std = self._load_std()   # 记录初始负载标准差供奖励参考
+        # 第一个时域的起始收益（_setup_horizon 内已设置，此处同步）
+        self._horizon_start_profit = self._init_profit
 
         state = np.array(self._optimizer.get_state_vector(), dtype=np.float32)
         n_emerg = sum(1 for t, _ in self._pending_events if t == "emergency")
@@ -308,8 +314,12 @@ class ALNSEnv(gym.Env):
         ctx = self._optimizer._step_context
         self._prev_objs     = list(ctx["current_objs"])
         self._prev_load_std = self._load_std()
+        # 记录本时域起始收益，用于时域总提升奖励
+        self._horizon_start_profit = max(-ctx["current_objs"][0], 1.0)
         # 注意：_init_profit 是 episode 级别变量，仅在 reset() 中设置，此处不覆盖
         self._horizon_iters = 0
+        # intermediate_profits：记录本时域内每 50 次迭代后档案最优收益（用于改进速率图）
+        self._intermediate_profits: list = []
 
     # ── step ─────────────────────────────────────────────────
     def step(self, action: int):
@@ -321,14 +331,23 @@ class ALNSEnv(gym.Env):
         )
         self._horizon_iters += 1
 
+        # 每 50 次迭代记录一次当前档案最优收益（用于改进速率图）
+        if self._horizon_iters % 50 == 0:
+            _snap = self._optimizer.archive.best_by_obj1()
+            _snap_p = (-_snap[1][0]) if _snap else (-self._optimizer._step_context["current_objs"][0])
+            self._intermediate_profits.append(round(_snap_p, 4))
+
         ctx         = self._optimizer._step_context
         cur_objs    = ctx["current_objs"]
         cur_profit  = -cur_objs[0]
         prev_profit = -self._prev_objs[0]
 
-        # 奖励：每步不给信号，仅记录状态变化，主要奖励在时域边界给出
+        # ── 每步即时小奖励：复用 step_once 返回的 ALNS 改进得分 ──────
+        # step_reward 值域：0（无改进）/ 2（SA接受）/ 6（入档案）/ 8（入档案+SA）
+        #                  / 10（支配当前解+入档案）/ 12（支配+帕累托加分）
+        # 缩放因子 0.02：使单步累计量级远小于时域边界主奖励，但为 PPO 提供可见梯度
         cur_load_std  = self._load_std()
-        reward = 0.0
+        reward = step_reward * 0.02
         self._prev_objs     = list(cur_objs)
         self._prev_load_std = cur_load_std
 
@@ -336,13 +355,12 @@ class ALNSEnv(gym.Env):
 
         # ── 时域边界：提交任务 + 事件处理 + 推进时间轴 ─────────
         if self._horizon_iters >= self.iters_per_horizon:
-            # 时域奖励：档案最优收益相对于 episode 初始收益的累积优势
-            # 使用累积优势而非增量，使奖励与 episode 全局质量挂钩
+            # 时域总提升奖励：本时域档案最优收益 - 本时域起始收益
+            # ep_rew_mean = 所有时域提升之和，与 profit 提升强相关
             best_entry_now = self._optimizer.archive.best_by_obj1()
             horizon_best_p = (-best_entry_now[1][0]) if best_entry_now else cur_profit
-            # 相对于 episode 初始收益的提升率，乘以系数使量级适中
-            relative_gain = (horizon_best_p - self._init_profit) / max(1.0, self._init_profit)
-            reward = self.w_profit * relative_gain * 10.0
+            horizon_gain = (horizon_best_p - self._horizon_start_profit) / max(1.0, self._horizon_start_profit)
+            reward += self.w_profit * horizon_gain * 10.0   # 注意改为 +=，保留本步小奖励
             # 负载改善额外加成（相对量）
             load_gain = (self._init_load_std - cur_load_std) / max(1.0, self._init_load_std)
             reward += self.w_load * load_gain
@@ -380,33 +398,58 @@ class ALNSEnv(gym.Env):
             self.t_current += RHC_EXEC_STEP
 
             if self.t_current >= RHC_TOTAL_DURATION:
-                done = True
-                # ── episode 终止奖励：全天提交收益相对于初始收益的提升率 ──
-                final_p = self.committed_solution.total_profit
+                # 整天结束：计算全天收益，标记 _day_done
+                self._day_done = True
+                from Main import compute_objective as _compute_obj
+                final_p, _, _ = _compute_obj(
+                    self.committed_solution, self.all_ships, self.global_satellites
+                )
+                self._day_final_profit   = final_p
+                self._day_final_load_std = self._load_std()
                 if final_p <= 0:
-                    # 异常保护：episode 崩溃时给予惩罚而非0奖励，便于诊断
-                    print(f"[WARN] episode 崩溃：场景={self._scene_name}, "
-                          f"committed任务数={len(self.committed_task_ids)}, "
-                          f"t_current={self.t_current:.0f}")
+                    print(f"[WARN] 天结束崩溃：场景={self._scene_name}, "
+                          f"committed任务数={len(self.committed_task_ids)}")
                     reward += -5.0
                 else:
                     terminal_gain = (final_p - self._init_profit) / max(1.0, self._init_profit)
-                    reward += self.w_terminal * terminal_gain
+                    reward += self.w_terminal * terminal_gain * 0.3
             else:
-                self._setup_horizon(seed=0)
+                self._day_done = False
+
+            # 时域结束就是一个 episode 结束
+            done = True
 
         state = np.array(self._optimizer.get_state_vector(), dtype=np.float32)
+        _horizon_ended = (self._horizon_iters == 0 and not done)
+        best_entry_info = self._optimizer.archive.best_by_obj1()
+        _horizon_best   = (-best_entry_info[1][0]) if best_entry_info else cur_profit
+        _h_iter_snap = self.iters_per_horizon if _horizon_ended or done else self._horizon_iters
         info  = {
-            "iter":         ctx["total_iter"],
-            "profit":       cur_profit,
-            "load_std":     cur_load_std,
-            "archive_size": self._optimizer.archive.size(),
-            "t_current":    self.t_current,
-            "committed":    len(self.committed_task_ids),
-            "event_profit": self._episode_event_profit,
+            "iter":               ctx["total_iter"],
+            "profit":             cur_profit,
+            "load_std":           cur_load_std,
+            "archive_size":       self._optimizer.archive.size(),
+            "t_current":          self.t_current,
+            "committed":          len(self.committed_task_ids),
+            "event_profit":       self._episode_event_profit,
+            "horizon_end":        done,
+            "horizon_best_profit": _horizon_best,
+            "horizon_idx":        int(self.t_current / RHC_EXEC_STEP),
+            "horizon_iter":       _h_iter_snap,
+            "intermediate_profits": list(self._intermediate_profits),
+            "horizon_start_profit": self._horizon_start_profit,
+            "scene":              self._day_scene,
+            # 天级信息（仅当天结束时有效）
+            "day_done":           self._day_done,
+            "day_final_profit":   self._day_final_profit   if self._day_done else 0.0,
+            "day_final_load_std": self._day_final_load_std if self._day_done else 0.0,
         }
         if done:
-            info["final_profit"] = self.committed_solution.total_profit
+            from Main import compute_objective as _compute_obj
+            _fp, _, _ = _compute_obj(
+                self.committed_solution, self.all_ships, self.global_satellites
+            )
+            info["final_profit"] = _fp
         return state, float(reward), done, False, info
 
     # ── _handle_pending_events ────────────────────────────────
