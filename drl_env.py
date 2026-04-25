@@ -107,12 +107,16 @@ class ALNSEnv(gym.Env):
         self._disabled_repair_idx  = disabled_repair_idx
 
         # 构建本实例的动作映射（去除被禁用算子后的连续重映射）
-        #   _d_map[new_idx] = original_destroy_idx
-        #   _r_map[new_idx] = original_repair_idx
+        # _d_map / _r_map：local_idx → original_idx（供 get_state_vector 填槽用）
+        # _instance_action_map：action → (local_d, local_r)，即缩短后列表的下标，
+        #   直接传给 step_once(destroy_idx, repair_idx) 以索引 destroy_ops/repair_ops
         self._d_map = [i for i in range(N_DESTROY) if i != disabled_destroy_idx]
         self._r_map = [i for i in range(N_REPAIR)  if i != disabled_repair_idx]
+        n_d_local = len(self._d_map)
+        n_r_local = len(self._r_map)
+        # 使用 LOCAL 索引（0..n_d_local-1 × 0..n_r_local-1），不使用原始索引
         self._instance_action_map: List[Tuple[int, int]] = [
-            (d, r) for d in self._d_map for r in self._r_map
+            (d, r) for d in range(n_d_local) for r in range(n_r_local)
         ]
         _n_actions = len(self._instance_action_map)
 

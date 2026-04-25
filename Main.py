@@ -463,6 +463,8 @@ class MOALNSOptimizer:
             # 单算子测试模式：仅使用指定的一对算子
             self.destroy_ops = [destroy_cls()]
             self.repair_ops  = [repair_cls(self.satellites, plan_duration=self.plan_duration)]
+            self._d_orig_map = [0]
+            self._r_orig_map = [0]
         else:
             _dis_d = set(disabled_destroy_indices or [])
             _dis_r = set(disabled_repair_indices  or [])
@@ -478,6 +480,9 @@ class MOALNSOptimizer:
             ]
             self.destroy_ops = [op for i, op in enumerate(_all_d) if i not in _dis_d]
             self.repair_ops  = [op for i, op in enumerate(_all_r) if i not in _dis_r]
+            # 记录 local→original 索引映射，供 get_state_vector 填充固定 3×3 槽
+            self._d_orig_map = [i for i in range(len(_all_d)) if i not in _dis_d]
+            self._r_orig_map = [i for i in range(len(_all_r)) if i not in _dis_r]
 
         # 算子权重和分数
         self.destroy_weights = [1.0] * len(self.destroy_ops)
@@ -593,7 +598,7 @@ class MOALNSOptimizer:
         seg_progress  = (total_iter % max(ctx.get('segment_size', 50), 1)) \
                         / max(ctx.get('segment_size', 50), 1)
 
-        # ── 算子历史表现（9 对：3破坏 × 3修复）──────────────────
+        # ── 算子历史表现（固定 3×3=9 对，消融实验中被去除的算子填 0）──────
         n_d = len(self.destroy_ops)
         n_r = len(self.repair_ops)
         seg_scores = ctx.get('seg_op_scores', [[0.0] * n_r for _ in range(n_d)])
@@ -601,13 +606,19 @@ class MOALNSOptimizer:
         seg_freq   = ctx.get('seg_op_freq',   [[0]   * n_r for _ in range(n_d)])
         total_calls = max(sum(seg_freq[d][r] for d in range(n_d) for r in range(n_r)), 1)
 
-        op_avg_scores = []
-        op_freq_norm  = []
-        for d in range(n_d):
-            for r in range(n_r):
-                c = seg_counts[d][r]
-                op_avg_scores.append(seg_scores[d][r] / c if c > 0 else 0.0)
-                op_freq_norm.append(seg_freq[d][r] / total_calls)
+        # 原始 3×3 网格；被禁用的算子对应格子保持 0
+        # self._d_index_map[local_idx] = original_idx（在 __init__ 中构建）
+        d_orig_map = getattr(self, '_d_orig_map', list(range(n_d)))
+        r_orig_map = getattr(self, '_r_orig_map', list(range(n_r)))
+
+        op_avg_scores = [0.0] * 9   # 固定 9 个槽（3破坏 × 3修复）
+        op_freq_norm  = [0.0] * 9
+        for local_d, orig_d in enumerate(d_orig_map):
+            for local_r, orig_r in enumerate(r_orig_map):
+                slot = orig_d * 3 + orig_r
+                c = seg_counts[local_d][local_r]
+                op_avg_scores[slot] = seg_scores[local_d][local_r] / c if c > 0 else 0.0
+                op_freq_norm[slot]  = seg_freq[local_d][local_r] / total_calls
 
         # ── 拼接状态向量 ──────────────────────────────────────
         state = [
