@@ -10,7 +10,8 @@ import os
 import sys
 import time
 import numpy as np
-sys.path.insert(0, r"D:\desktop\毕设\DRL")
+# BiYeSheJi 自身模块（drl_env.py 等）优先；DRL 中的 Main.py/算子.py 等作为后备
+sys.path.append(r"D:\desktop\毕设\DRL")
 
 from stable_baselines3 import PPO
 from stable_baselines3.common.env_util import make_vec_env
@@ -26,9 +27,10 @@ from drl_logger import ExperimentLogger, make_exp_name
 # ── 超参 ──────────────────────────────────────────────────────
 TOTAL_TIMESTEPS   = 200000
 N_ENVS            = 1          # 单进程（ALNS 内部已多线程），改为 >1 需 SubprocVecEnv
-MAX_ITER_PER_EP   = 500   # 每个3h时域的ALNS迭代次数，全集=24×100=7200步
-N_STEPS           = 4096       # PPO rollout 长度（加大提高样本效率）
-BATCH_SIZE        = 512        # 需整除 N_STEPS*N_ENVS
+MAX_ITER_PER_EP   = 1000   # 每个3h时域的ALNS迭代次数（= 单 episode 步数）
+# N_STEPS 在 run_single_experiment 中按 iters_per_ep 动态计算，此处为全局默认值
+N_STEPS           = 1000       # 默认 rollout 长度 = iters_per_horizon，每次 rollout 恰好包含若干完整 episode
+BATCH_SIZE        = 200        # 需整除 N_STEPS；单 episode=1000步 → batch 200，5 mini-batch/rollout
 N_EPOCHS          = 10
 LEARNING_RATE     = 3e-4
 CLIP_RANGE        = 0.2
@@ -46,16 +48,84 @@ os.makedirs(LOG_DIR,    exist_ok=True)
 FINAL_MODEL_PATH = os.path.join(MODEL_DIR, "ppo_alns")
 BEST_MODEL_PATH  = os.path.join(MODEL_DIR, "ppo_alns_best")
 
+# ── 参数扫描实验开关 ──────────────────────────────────────────
+# EXPERIMENT_SWEEP = 0  → 正常单次训练（使用上方超参）
+# EXPERIMENT_SWEEP = 1  → 连续跑三组参数实验，训练结束后自动归档代码
+# EXPERIMENT_SWEEP = 2  → 消融实验（依次去除 6 个算子之一）
+EXPERIMENT_SWEEP = 2
 
-def make_train_env():
-    env = ALNSEnv(mode="train", iters_per_horizon=MAX_ITER_PER_EP)
+# 要扫描的参数名（二选一）：
+#   "MAX_ITER_PER_EP"  —— ALNS 每时域迭代次数（对应 iters_per_horizon）
+#   "HORIZON_HOURS"   —— 滚动时域长度（小时），2/3/4 对应 7200/10800/14400 s
+# 实验列表：每项为 (param_name, param_value, iters_per_ep, horizon_hours)
+# MAX_ITER_PER_EP 实验：时域固定 3h，迭代次数变化
+# HORIZON_HOURS   实验：迭代次数固定 1000，时域长度变化
+SWEEP_EXPERIMENTS = [
+    ("MAX_ITER_PER_EP", 500,  500,  3.0),
+    ("MAX_ITER_PER_EP", 1000, 1000, 3.0),
+    ("MAX_ITER_PER_EP", 1500, 1500, 3.0),
+    ("HORIZON_HOURS",   2,    1000, 2.0),
+    ("HORIZON_HOURS",   4,    1000, 4.0),
+]
+
+# 实验归档根目录（按参数名自动选子文件夹）
+SWEEP_SAVE_ROOT = r"G:\DRL\参数设置\新"
+PROJECT_ROOT = r"D:\desktop\毕设\参数设置-DRL"
+PARAM_SUBDIR_MAP = {
+    "MAX_ITER_PER_EP": "ALNS迭代次数",
+    "HORIZON_HOURS":   "滚动时域长度",
+}
+
+# ── 消融实验配置 ──────────────────────────────────────────────
+# 每次去掉一个算子，共 6 组
+# 格式：(op_name, type, original_idx)
+#   type="destroy" → disabled_destroy_idx=original_idx
+#   type="repair"  → disabled_repair_idx=original_idx
+ABLATION_OPERATORS = [
+    ("IntervalDestroy",          "destroy", 0),
+    ("LoadBalanceDestroy",       "destroy", 1),
+    ("ShipClusterDestroy",       "destroy", 2),
+    ("GreedyProfitRepair",       "repair",  0),
+    ("RegretRepair",             "repair",  1),
+    ("EarliestCompletionRepair", "repair",  2),
+]
+# 消融实验代码归档根目录（每个算子单独子目录）
+ABLATION_CODE_ROOT = r"G:\DRL\消融实验"
+# 消融实验 CSV 输出根目录（每个算子单独子目录）
+ABLATION_CSV_ROOT  = r"D:\desktop\data\消融实验"
+
+
+def save_project_snapshot(param_name: str, param_value, save_root: str, subdir: str) -> None:
+    """
+    将当前项目目录 PROJECT_ROOT 的全部文件复制到
+    {save_root}/{subdir}/{param_name}-{param_value}/ 下。
+    每个实验使用独立子目录保存，避免覆盖前一次归档。
+    """
+    import shutil
+    dest_root = os.path.join(save_root, subdir, f"{param_name}-{param_value}")
+    _IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", ".git")
+    if os.path.exists(dest_root):
+        shutil.rmtree(dest_root)
+    os.makedirs(os.path.dirname(dest_root), exist_ok=True)
+    shutil.copytree(PROJECT_ROOT, dest_root, ignore=_IGNORE)
+    print(f"  📁 代码已归档 → {dest_root}")
+
+
+def make_train_env(iters: int = MAX_ITER_PER_EP, horizon_len: float = 10800.0,
+                   disabled_destroy_idx=None, disabled_repair_idx=None):
+    env = ALNSEnv(mode="train", iters_per_horizon=iters, horizon_len=horizon_len,
+                  disabled_destroy_idx=disabled_destroy_idx,
+                  disabled_repair_idx=disabled_repair_idx)
     env = Monitor(env, LOG_DIR)
     return env
 
 
-def make_eval_env():
-    """评估环境：固定圶14，种嬅0"""
-    env = ALNSEnv(mode="test", iters_per_horizon=MAX_ITER_PER_EP)
+def make_eval_env(iters: int = MAX_ITER_PER_EP, horizon_len: float = 10800.0,
+                  disabled_destroy_idx=None, disabled_repair_idx=None):
+    """评估环境"""
+    env = ALNSEnv(mode="test", iters_per_horizon=iters, horizon_len=horizon_len,
+                  disabled_destroy_idx=disabled_destroy_idx,
+                  disabled_repair_idx=disabled_repair_idx)
     env = Monitor(env)
     return env
 
@@ -103,18 +173,22 @@ class TrainingProgressCallback(BaseCallback):
         self._sample_step_counter = 0
         # 时域级别打印控制
         self._print_horizon = True
+        # 天级别累积：每 24 个 episode = 1 天（86400s / 3600s）
+        self.HORIZONS_PER_DAY  = 24
+        self._day_idx          = 1      # 当前是第几天
+        self._day_ep_in_day    = 0      # 天内已完成时域数
+        self._day_accum_profit = 0.0    # 本天累积收益
 
     def _on_training_start(self) -> None:
         self._t_start    = time.time()
         self._ep_t_start = time.time()
         self._step_start = 0
-        print("\n" + "=" * 70)
-        print(f"  训练开始 | 总目标步数: {TOTAL_TIMESTEPS:,} | MaxIter/ep: {MAX_ITER_PER_EP}")
-        print("=" * 70)
-        print(f"  {'ep':>6}  {'steps':>8}  {'profit':>10}  "
-              f"{'load_std':>10}  {'arch':>5}  {'speed':>8}")
-        print("  （每时域结束时缩进打印：[epN] 时域X/24  本域最优=...已提交任务=...）")
-        print("-" * 70)
+        print("\n" + "=" * 90)
+        print(f"  训练开始 | 每episode=1时域 | 每24ep=1天 | 总目标步数: {TOTAL_TIMESTEPS:,}")
+        print("=" * 90)
+        print(f"  {'ep':>6}  {'steps':>8}  {'day_profit':>13}  {'this_hor_profit':>14}  "
+              f"{'load_std':>10}  {'arch':>5}  {'scene':>6}  {'speed':>7}  day")
+        print("-" * 90)
 
     def _on_step(self) -> bool:
         infos   = self.locals.get("infos", [])
@@ -233,9 +307,10 @@ class TrainingProgressCallback(BaseCallback):
                 self._ep_t_start = time.time()
 
                 terminal_info = info.get("terminal_info", info)
-                profit   = float(terminal_info.get("final_profit",
+                profit   = float(terminal_info.get("committed_profit",
+                                  terminal_info.get("final_profit",
                                   terminal_info.get("profit",
-                                  self._env_profit.get(i, float("nan")))))
+                                  self._env_profit.get(i, float("nan"))))))
                 load_std = float(terminal_info.get("load_std",
                                   self._env_load_std.get(i, float("nan"))))
                 arch     = int(terminal_info.get("archive_size",
@@ -244,6 +319,18 @@ class TrainingProgressCallback(BaseCallback):
 
                 self.ep_profits.append(profit)
                 self.ep_load_stds.append(load_std)
+
+                # 天级别累积
+                self._day_accum_profit += profit
+                self._day_ep_in_day    += 1
+                # 保存当前累积值供本 ep 打印使用（天末重置前）
+                _print_accum   = self._day_accum_profit
+                _print_in_day  = self._day_ep_in_day
+                # 判断是否到天末，提前计算 day_total_for_csv 供 CSV 使用
+                if self._day_ep_in_day >= self.HORIZONS_PER_DAY:
+                    day_total_for_csv = self._day_accum_profit
+                else:
+                    day_total_for_csv = ""
 
                 ep_act  = list(self._cur_ep_actions)
                 self.ep_action_counts.append(ep_act)
@@ -273,6 +360,10 @@ class TrainingProgressCallback(BaseCallback):
                         "bonus":               "",
                         "ship_bonus_count":    "",
                         "sat_full_cover_count":"",
+                        "day_idx":             self._day_idx,
+                        "day_ep_in_day":       self._day_ep_in_day,
+                        "day_accum_profit":    round(self._day_accum_profit, 4),
+                        "day_total_profit":    round(day_total_for_csv, 4) if day_total_for_csv != "" else "",
                         "committed_task_count":terminal_info.get("committed", ""),
                         "seek_count":          "",
                         "identify_count":      "",
@@ -288,16 +379,23 @@ class TrainingProgressCallback(BaseCallback):
                     })
                     self._logger.flush_value_samples()   # episode 结束时 flush
 
-                # 全天汇总打印
-                day_done = terminal_info.get("day_done", False)
-                if day_done:
-                    day_profit   = float(terminal_info.get("day_final_profit",   0.0))
-                    day_load_std = float(terminal_info.get("day_final_load_std", 0.0))
-                    print(f"  ★ 场景{scene_n} 全天完成 | 全天收益={day_profit:.2f} | 负载标准差={day_load_std:.2f}")
-
                 self._env_profit.pop(i, None)
                 self._env_load_std.pop(i, None)
                 self._env_arch.pop(i, None)
+
+                # ── 天结束：24 个时域 = 1 天 ───────────────────────
+                if self._day_ep_in_day >= self.HORIZONS_PER_DAY:
+                    # TensorBoard 天级别指标
+                    self.logger.record("day/total_profit", day_total_for_csv)
+                    self.logger.dump(self.num_timesteps)
+                    print(f"  {'─'*66}")
+                    print(f"  ✦ Day {self._day_idx:>3}  全天总收益 = {day_total_for_csv:>10.2f}"
+                          f"  (ep {self.ep_count - self.HORIZONS_PER_DAY + 1}"
+                          f" ~ {self.ep_count})")
+                    print(f"  {'─'*66}")
+                    self._day_idx         += 1
+                    self._day_ep_in_day    = 0
+                    self._day_accum_profit = 0.0
 
                 if self.ep_count % self.print_freq == 0:
                     elapsed  = time.time() - self._t_start
@@ -305,14 +403,11 @@ class TrainingProgressCallback(BaseCallback):
                     speed    = (steps - self._step_start) / max(elapsed, 1e-9)
                     self._t_start    = time.time()
                     self._step_start = steps
-                    window   = min(10, len(self.ep_profits))
-                    avg_p    = sum(self.ep_profits[-window:]) / window
-                    avg_ls   = (sum(self.ep_load_stds[-window:]) / window
-                                if self.ep_load_stds else float("nan"))
+                    # 使用天末重置前保存的累积值
                     print(f"  {self.ep_count:>6}  {steps:>8,}  "
-                          f"{profit:>10.2f}  {load_std:>10.2f}  "
-                          f"{arch:>5}  {speed:>7.1f}/s"
-                          f"  (avg10: profit={avg_p:.2f} load={avg_ls:.2f})")
+                          f"{_print_accum:>13.2f}  {profit:>14.2f}  "
+                          f"{load_std:>10.2f}  {arch:>5}  {scene_n:>6}  {speed:>6.1f}/s  "
+                          f"{_print_in_day}/{self.HORIZONS_PER_DAY}")
         return True
 
     def _on_training_end(self) -> None:
@@ -337,71 +432,237 @@ class TrainingProgressCallback(BaseCallback):
             self._logger.close()
 
 
-def main(
-    excluded_destroy_idx: int = None,
-    excluded_repair_idx: int = None,
-    model_dir: str = None,
-    log_dir: str = None,
-    exp_tag: str = "",
-):
-    _model_dir = model_dir or MODEL_DIR
-    _log_dir   = log_dir   or LOG_DIR
-    os.makedirs(_model_dir, exist_ok=True)
-    os.makedirs(_log_dir,   exist_ok=True)
+def run_single_experiment(
+    iters_per_ep: int = MAX_ITER_PER_EP,
+    horizon_hours: float = 3.0,
+    param_name: str = "",
+    param_value = None,
+    archive: bool = False,
+    disabled_destroy_idx=None,
+    disabled_repair_idx=None,
+    csv_output_dir: str = None,
+) -> None:
+    """
+    运行一次完整训练实验。
+    iters_per_ep        : ALNS 每时域迭代次数
+    horizon_hours       : 滚动时域长度（小时）
+    param_name          : 参数名（仅用于归档文件夹命名）
+    param_value         : 参数值
+    archive             : 训练结束后是否将项目归档到 SWEEP_SAVE_ROOT
+    disabled_destroy_idx: 消融实验：要去除的破坏算子原始索引（0/1/2），None=不去除
+    disabled_repair_idx : 消融实验：要去除的修复算子原始索引（0/1/2），None=不去除
+    csv_output_dir      : CSV 输出根目录；None=使用默认 OUTPUT_BASE
+    """
+    horizon_len = horizon_hours * 3600.0
+    print(f"\n{'='*70}")
+    print(f"  实验参数: iters_per_ep={iters_per_ep}  horizon={horizon_hours}h")
+    print(f"{'='*70}")
 
-    _final_model_path = os.path.join(_model_dir, "ppo_alns")
-    _best_model_path  = os.path.join(_model_dir, "ppo_alns_best")
+    from drl_logger import ExperimentLogger, make_exp_name
+    exp_config = {
+        "iters_per_horizon": iters_per_ep,
+        "horizon_len":       int(horizon_len),
+        "exec_step":         int(3600),
+        "total_timesteps":   TOTAL_TIMESTEPS,
+        "n_steps":           N_STEPS,
+        "batch_size":        BATCH_SIZE,
+        "n_epochs":          N_EPOCHS,
+        "learning_rate":     LEARNING_RATE,
+        "clip_range":        CLIP_RANGE,
+        "gamma":             GAMMA,
+        "gae_lambda":        GAE_LAMBDA,
+        "ent_coef":          ENT_COEF,
+        "vf_coef":           VF_COEF,
+        "train_scenes":      ["场景1", "场景2", "场景3"],
+    }
+    # N_STEPS = iters_per_ep × N_ENVS（恰好 1 个 episode / rollout / env）
+    ep_n_steps    = iters_per_ep * N_ENVS
+    ep_batch_size = max(iters_per_ep // 5, 64)   # 约 5 个 mini-batch，且能整除 ep_n_steps
+    # 保证 ep_batch_size 能整除 ep_n_steps
+    while ep_n_steps % ep_batch_size != 0:
+        ep_batch_size -= 1
 
+    exp_config["n_steps"]    = ep_n_steps
+    exp_config["batch_size"] = ep_batch_size
+    exp_name   = make_exp_name(exp_config)
+    exp_logger = ExperimentLogger(exp_name, exp_config, output_base=csv_output_dir)
+
+    train_env = DummyVecEnv([
+        (lambda i=iters_per_ep, h=horizon_len,
+               dd=disabled_destroy_idx, dr=disabled_repair_idx:
+               make_train_env(i, h, dd, dr))
+        for _ in range(N_ENVS)
+    ])
+    train_env = VecNormalize(
+        train_env, norm_obs=True, norm_reward=True,
+        clip_obs=10.0, clip_reward=10.0, gamma=GAMMA,
+    )
+
+    eval_env = DummyVecEnv(
+        [lambda i=iters_per_ep, h=horizon_len,
+                dd=disabled_destroy_idx, dr=disabled_repair_idx:
+                make_eval_env(i, h, dd, dr)]
+    )
+    eval_env = VecNormalize(
+        eval_env, norm_obs=True, norm_reward=False,
+        clip_obs=10.0, training=False,
+    )
+
+    model = PPO(
+        policy          = "MlpPolicy",
+        env             = train_env,
+        n_steps         = ep_n_steps,
+        batch_size      = ep_batch_size,
+        n_epochs        = N_EPOCHS,
+        learning_rate   = LEARNING_RATE,
+        clip_range      = CLIP_RANGE,
+        gamma           = GAMMA,
+        gae_lambda      = GAE_LAMBDA,
+        ent_coef        = ENT_COEF,
+        vf_coef         = VF_COEF,
+        max_grad_norm   = MAX_GRAD_NORM,
+        verbose         = 1,          # 保留 PPO 自带迭代表格（ep_len_mean / ep_rew_mean 等）
+        tensorboard_log = LOG_DIR,
+        policy_kwargs   = dict(net_arch=dict(pi=[128, 128], vf=[256, 256, 256])),
+    )
+    print(f"  N_STEPS={ep_n_steps}  BATCH_SIZE={ep_batch_size}  (rollout=1 episode)")
+
+    eval_callback = EvalCallback(
+        eval_env,
+        best_model_save_path = BEST_MODEL_PATH,
+        log_path             = LOG_DIR,
+        eval_freq            = max(50_000 // N_ENVS, 1),
+        n_eval_episodes      = 2,
+        deterministic        = True,
+        verbose              = 1,
+    )
+    checkpoint_callback = CheckpointCallback(
+        save_freq   = max(100_000 // N_ENVS, 1),
+        save_path   = MODEL_DIR,
+        name_prefix = "ppo_alns_ckpt",
+    )
+    progress_callback = TrainingProgressCallback(
+        print_freq=1, verbose=0, logger=exp_logger
+    )
+    callbacks = CallbackList([eval_callback, checkpoint_callback, progress_callback])
+
+    model.learn(
+        total_timesteps = TOTAL_TIMESTEPS,
+        callback        = callbacks,
+        progress_bar    = False,
+    )
+
+    vec_norm_path = os.path.join(MODEL_DIR, "vec_normalize.pkl")
+    train_env.save(vec_norm_path)
+    print(f"VecNormalize 统计已保存: {vec_norm_path}")
+
+    model.save(FINAL_MODEL_PATH)
+    print(f"\n✅ 训练完成，模型已保存至: {FINAL_MODEL_PATH}.zip")
+
+    from drl_visualize import save_training_plots, VIZ_DIR
+    save_training_plots(
+        ep_profits          = progress_callback.ep_profits,
+        ep_load_stds        = progress_callback.ep_load_stds,
+        action_counts_total = progress_callback.action_counts_total,
+        ep_action_counts    = progress_callback.ep_action_counts,
+        save_dir            = VIZ_DIR,
+    )
+
+    if archive and param_name:
+        subdir = PARAM_SUBDIR_MAP.get(param_name, param_name)
+        save_project_snapshot(param_name, param_value, SWEEP_SAVE_ROOT, subdir)
+
+
+def run_ablation_experiments() -> None:
+    """
+    消融实验：依次去除 6 个算子之一，各运行一次完整训练。
+    代码归档 → G:\\DRL\\消融实验\\{op_name}\\
+    CSV 输出 → D:\\desktop\\data\\消融实验\\{op_name}\\
+    固定参数：horizon=3h，ALNS iters=1000
+    """
+    print(f"\n{'='*70}")
+    print("  [消融实验] 共 6 组，每组去除一个算子")
+    print(f"{'='*70}\n")
+    for op_name, op_type, op_idx in ABLATION_OPERATORS:
+        print(f"\n>>> 消融算子: {op_name}  (type={op_type}, idx={op_idx})")
+        dis_d = op_idx if op_type == "destroy" else None
+        dis_r = op_idx if op_type == "repair"  else None
+        csv_out = os.path.join(ABLATION_CSV_ROOT, op_name)
+        os.makedirs(csv_out, exist_ok=True)
+        run_single_experiment(
+            iters_per_ep         = 1000,
+            horizon_hours        = 3.0,
+            param_name           = op_name,
+            param_value          = f"remove_{op_name}",
+            archive              = True,
+            disabled_destroy_idx = dis_d,
+            disabled_repair_idx  = dis_r,
+            csv_output_dir       = csv_out,
+        )
+        # 额外归档代码到消融实验专用目录（G:\DRL\消融实验\{op_name}\）
+        import shutil
+        code_dest = os.path.join(ABLATION_CODE_ROOT, op_name)
+        _IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", ".git")
+        if os.path.exists(code_dest):
+            shutil.rmtree(code_dest)
+        os.makedirs(os.path.dirname(code_dest) if os.path.dirname(code_dest) else code_dest, exist_ok=True)
+        shutil.copytree(PROJECT_ROOT, code_dest, ignore=_IGNORE)
+        print(f"  📁 代码已归档 → {code_dest}")
+    print("\n✅ 全部消融实验完成")
+
+
+def main():
     print("=== PPO ALNS 算子选择训练 ===")
-    if exp_tag:
-        print(f"消融实验标签: {exp_tag}")
     print(f"训练总步数: {TOTAL_TIMESTEPS:,}")
 
+    if EXPERIMENT_SWEEP == 1:
+        # ── 参数扫描模式 ────────────────────────────────────
+        print(f"\n[参数扫描] 共 {len(SWEEP_EXPERIMENTS)} 组实验")
+        for param_name, param_value, iters, hours in SWEEP_EXPERIMENTS:
+            run_single_experiment(
+                iters_per_ep  = iters,
+                horizon_hours = hours,
+                param_name    = param_name,
+                param_value   = param_value,
+                archive       = True,
+            )
+        print("\n✅ 全部参数扫描实验完成")
+        return
+
+    if EXPERIMENT_SWEEP == 2:
+        # ── 消融实验模式 ────────────────────────────────────
+        run_ablation_experiments()
+        return
+
+    # ── 正常单次训练模式 ────────────────────────────────────
     # 初始化实验数据记录器
     from drl_logger import ExperimentLogger, make_exp_name
     exp_config = {
-        "iters_per_horizon":    MAX_ITER_PER_EP,
-        "horizon_len":          int(10800),
-        "exec_step":            int(3600),
-        "total_timesteps":      TOTAL_TIMESTEPS,
-        "n_steps":              N_STEPS,
-        "batch_size":           BATCH_SIZE,
-        "n_epochs":             N_EPOCHS,
-        "learning_rate":        LEARNING_RATE,
-        "clip_range":           CLIP_RANGE,
-        "gamma":                GAMMA,
-        "gae_lambda":           GAE_LAMBDA,
-        "ent_coef":             ENT_COEF,
-        "vf_coef":              VF_COEF,
-        "train_scenes":         ["场景1", "场景2", "场景3"],
-        "excluded_destroy_idx": excluded_destroy_idx,
-        "excluded_repair_idx":  excluded_repair_idx,
-        "ablation_tag":         exp_tag,
+        "iters_per_horizon": MAX_ITER_PER_EP,
+        "horizon_len":       int(10800),   # RHC_HORIZON_LEN
+        "exec_step":         int(3600),    # RHC_EXEC_STEP
+        "total_timesteps":   TOTAL_TIMESTEPS,
+        "n_steps":           N_STEPS,
+        "batch_size":        BATCH_SIZE,
+        "n_epochs":          N_EPOCHS,
+        "learning_rate":     LEARNING_RATE,
+        "clip_range":        CLIP_RANGE,
+        "gamma":             GAMMA,
+        "gae_lambda":        GAE_LAMBDA,
+        "ent_coef":          ENT_COEF,
+        "vf_coef":           VF_COEF,
+        "train_scenes":      ["场景1", "场景2", "场景3"],
     }
-    exp_name   = make_exp_name(exp_config) + (f"_{exp_tag}" if exp_tag else "")
-    exp_logger = ExperimentLogger(exp_name, exp_config, base_dir=_log_dir)
+    exp_name   = make_exp_name(exp_config)
+    exp_logger = ExperimentLogger(exp_name, exp_config)
 
-    def _make_train_env():
-        env = ALNSEnv(
-            mode="train",
-            iters_per_horizon=MAX_ITER_PER_EP,
-            excluded_destroy_idx=excluded_destroy_idx,
-            excluded_repair_idx=excluded_repair_idx,
-        )
-        env = Monitor(env, _log_dir)
-        return env
+    # N_STEPS = MAX_ITER_PER_EP（1 rollout = 1 episode）
+    _ep_n_steps    = MAX_ITER_PER_EP * N_ENVS
+    _ep_batch_size = max(MAX_ITER_PER_EP // 5, 64)
+    while _ep_n_steps % _ep_batch_size != 0:
+        _ep_batch_size -= 1
 
-    def _make_eval_env():
-        env = ALNSEnv(
-            mode="test",
-            iters_per_horizon=MAX_ITER_PER_EP,
-            excluded_destroy_idx=excluded_destroy_idx,
-            excluded_repair_idx=excluded_repair_idx,
-        )
-        env = Monitor(env)
-        return env
-
-    train_env = DummyVecEnv([_make_train_env for _ in range(N_ENVS)])
+    train_env = DummyVecEnv([make_train_env for _ in range(N_ENVS)])
     # VecNormalize：对观测和奖励归一化，缓解 Critic 拟合困难（explained_variance 极差）
     train_env = VecNormalize(
         train_env,
@@ -412,7 +673,7 @@ def main(
         gamma=GAMMA,
     )
 
-    eval_env = DummyVecEnv([_make_eval_env])
+    eval_env = DummyVecEnv([lambda: make_eval_env()])
     eval_env = VecNormalize(
         eval_env,
         norm_obs=True,
@@ -424,8 +685,8 @@ def main(
     model = PPO(
         policy          = "MlpPolicy",
         env             = train_env,
-        n_steps         = N_STEPS,
-        batch_size      = BATCH_SIZE,
+        n_steps         = _ep_n_steps,
+        batch_size      = _ep_batch_size,
         n_epochs        = N_EPOCHS,
         learning_rate   = LEARNING_RATE,
         clip_range      = CLIP_RANGE,
@@ -434,19 +695,20 @@ def main(
         ent_coef        = ENT_COEF,
         vf_coef         = VF_COEF,
         max_grad_norm   = MAX_GRAD_NORM,
-        verbose         = 1,
-        tensorboard_log = _log_dir,
+        verbose         = 1,          # 保留 PPO 自带迭代表格（ep_len_mean / ep_rew_mean 等）
+        tensorboard_log = LOG_DIR,
         # pi/vf 分离网络：给 Critic 更大容量以改善 explained_variance
         policy_kwargs   = dict(
             net_arch=dict(pi=[128, 128], vf=[256, 256, 256])
         ),
     )
+    print(f"  N_STEPS={_ep_n_steps}  BATCH_SIZE={_ep_batch_size}  (rollout=1 episode)")
 
     # 回调：每 50k 步评估一次，同时保存检查点
     eval_callback = EvalCallback(
         eval_env,
-        best_model_save_path = _best_model_path,
-        log_path             = _log_dir,
+        best_model_save_path = BEST_MODEL_PATH,
+        log_path             = LOG_DIR,
         eval_freq            = max(50_000 // N_ENVS, 1),
         n_eval_episodes      = 2,
         deterministic        = True,
@@ -454,7 +716,7 @@ def main(
     )
     checkpoint_callback = CheckpointCallback(
         save_freq  = max(100_000 // N_ENVS, 1),
-        save_path  = _model_dir,
+        save_path  = MODEL_DIR,
         name_prefix= "ppo_alns_ckpt",
     )
     progress_callback = TrainingProgressCallback(print_freq=1, verbose=0, logger=exp_logger)
@@ -467,12 +729,12 @@ def main(
     )
 
     # 保存 VecNormalize 归一化统计（推理时需要加载）
-    vec_norm_path = os.path.join(_model_dir, "vec_normalize.pkl")
+    vec_norm_path = os.path.join(MODEL_DIR, "vec_normalize.pkl")
     train_env.save(vec_norm_path)
     print(f"VecNormalize 统计已保存: {vec_norm_path}")
 
-    model.save(_final_model_path)
-    print(f"\n✅ 训练完成，模型已保存至: {_final_model_path}.zip")
+    model.save(FINAL_MODEL_PATH)
+    print(f"\n✅ 训练完成，模型已保存至: {FINAL_MODEL_PATH}.zip")
 
     # ── 生成训练过程可视化图 ──────────────────────────────────
     from drl_visualize import save_training_plots, plot_all_scenes_eval, VIZ_DIR

@@ -33,7 +33,7 @@ MODEL_DIR       = r"D:\desktop\毕设\DRL\drl_models"
 FINAL_MODEL     = os.path.join(MODEL_DIR, "ppo_alns.zip")
 BEST_MODEL      = os.path.join(MODEL_DIR, "ppo_alns_best", "best_model.zip")
 VEC_NORM        = os.path.join(MODEL_DIR, "vec_normalize.pkl")
-DEFAULT_SCENE   = r"D:\desktop\data\多场景数据\场景1"
+DEFAULT_SCENE   = r"D:\desktop\data\多场景数据\场景2"
 ITERS_PER_HOR   = 200   # 与训练时保持一致
 
 
@@ -82,9 +82,11 @@ def run_ppo(scene_dir: str, seed: int, use_best: bool = False,
 
     # ── 推理 ──────────────────────────────────────────────────
     obs = eval_env.reset()
-    # 指定场景和种子
+    # 指定场景、种子和起始时间
+    # drl_infer 需要从当天 0 点开始推理，而训练脚本仍可保持随机起点
     eval_env.env_method("reset", indices=[0],
-                        seed=seed, options={"scene_name": scene_name})
+                        seed=seed,
+                        options={"scene_name": scene_name, "t_current": 0.0})
     obs = eval_env.reset()
 
     action_counts = [0] * 9

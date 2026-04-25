@@ -86,19 +86,35 @@ class ALNSEnv(gym.Env):
         self,
         mode: str = "train",
         iters_per_horizon: int = 300,
+        horizon_len: float = 10800.0,   # 滚动时域长度（秒），默认 3h
         reward_weights: Optional[dict] = None,
-        num_emergency_events: int = 5,
-        num_ship_turn_events: int = 5,
-        excluded_destroy_idx: Optional[int] = None,
-        excluded_repair_idx: Optional[int] = None,
+        num_emergency_events: int = 10,
+        num_ship_turn_events: int = 10,
+        disabled_destroy_idx: Optional[int] = None,   # 消融实验：要禁用的破坏算子原始索引
+        disabled_repair_idx:  Optional[int] = None,   # 消融实验：要禁用的修复算子原始索引
     ):
         super().__init__()
         self.mode                 = mode
         self.iters_per_horizon    = iters_per_horizon
+        # 用传入的 horizon_len 覆盖全局常量，以支持多时域长度实验
+        global RHC_HORIZON_LEN
+        RHC_HORIZON_LEN = float(horizon_len)
         self.num_emergency_events = num_emergency_events
         self.num_ship_turn_events = num_ship_turn_events
-        self.excluded_destroy_idx = excluded_destroy_idx
-        self.excluded_repair_idx  = excluded_repair_idx
+
+        # 消融实验：记录要禁用的算子原始索引
+        self._disabled_destroy_idx = disabled_destroy_idx
+        self._disabled_repair_idx  = disabled_repair_idx
+
+        # 构建本实例的动作映射（去除被禁用算子后的连续重映射）
+        #   _d_map[new_idx] = original_destroy_idx
+        #   _r_map[new_idx] = original_repair_idx
+        self._d_map = [i for i in range(N_DESTROY) if i != disabled_destroy_idx]
+        self._r_map = [i for i in range(N_REPAIR)  if i != disabled_repair_idx]
+        self._instance_action_map: List[Tuple[int, int]] = [
+            (d, r) for d in self._d_map for r in self._r_map
+        ]
+        _n_actions = len(self._instance_action_map)
 
         rw = reward_weights or {}
         self.w_profit   = rw.get("w_profit",   1.0)
@@ -106,13 +122,6 @@ class ALNSEnv(gym.Env):
         self.w_terminal = rw.get("w_terminal", 10.0)
 
         self.STATE_DIM = 33  # MOALNSOptimizer.STATE_DIM（直接写死，避免 import 时序问题）
-
-        # 根据排除的算子过滤 ACTION_MAP
-        self._action_map: List[Tuple[int, int]] = [
-            (d, r) for d, r in ACTION_MAP
-            if d != excluded_destroy_idx and r != excluded_repair_idx
-        ]
-        _n_actions = len(self._action_map)
 
         self.observation_space = spaces.Box(
             low=-np.inf, high=np.inf, shape=(self.STATE_DIM,), dtype=np.float32
@@ -141,14 +150,8 @@ class ALNSEnv(gym.Env):
         self._successor_map: Dict      = {}
         self._total_tasks              = 0
         self._episode_event_profit     = 0.0
-        # 天级状态：一天结束后才重新生成全局数据
-        self._day_done             = True   # 初始时设为 True，触发首次全局初始化
-        self._day_seed             = 0
-        self._day_scene            = ""
-        self._day_final_profit     = 0.0    # 当天全天最终收益（第 24 个时域结束后计算）
-        self._day_final_load_std   = 0.0
 
-    # ── reset ────────────────────────────────────────────────
+    # ── reset ────────────────────────────────────────────
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
         np_rng  = np.random.default_rng(seed)
@@ -190,7 +193,14 @@ class ALNSEnv(gym.Env):
                 self._successor_map[dep.task_id].append(task.task_id)
 
         # ── 初始化 RHC 状态 ───────────────────────────────────
-        self.t_current          = 0.0
+        # t_current 从 24 个时域起点中随机采样，使智能体训练覆盖全天各时段；
+        # 若 options["t_current"] 已指定（如有序评估），则直接使用。
+        n_horizons = int(RHC_TOTAL_DURATION / RHC_EXEC_STEP)   # 24
+        if options and "t_current" in options:
+            self.t_current = float(options["t_current"])
+        else:
+            horizon_idx    = int(np_rng.integers(0, n_horizons))
+            self.t_current = horizon_idx * RHC_EXEC_STEP
         self.committed_solution = Solution()
         self.committed_task_ids = set()
         self._episode_event_profit = 0.0
@@ -244,6 +254,7 @@ class ALNSEnv(gym.Env):
             "scene":            scene_name,
             "seed":             py_seed,
             "t_current":        self.t_current,
+            "horizon_idx":      int(self.t_current / RHC_EXEC_STEP),
             "horizon_step":     0,
             "total_tasks":      self._total_tasks,
             "committed":        0,
@@ -315,8 +326,12 @@ class ALNSEnv(gym.Env):
             archive_max_size=50,
             random_seed=seed + int(self.t_current),
             frozen_tasks=frozen,
-            excluded_destroy_idx=self.excluded_destroy_idx,
-            excluded_repair_idx=self.excluded_repair_idx,
+            disabled_destroy_indices=(
+                [self._disabled_destroy_idx] if self._disabled_destroy_idx is not None else None
+            ),
+            disabled_repair_indices=(
+                [self._disabled_repair_idx]  if self._disabled_repair_idx  is not None else None
+            ),
         )
         self._optimizer.init_step_context(
             initial_sol=h_sol,
@@ -336,7 +351,7 @@ class ALNSEnv(gym.Env):
 
     # ── step ─────────────────────────────────────────────────
     def step(self, action: int):
-        di, ri = self._action_map[action]
+        di, ri = self._instance_action_map[action]
 
         # 执行一次 ALNS 迭代
         step_reward, _ = self._optimizer.step_once(
@@ -366,7 +381,7 @@ class ALNSEnv(gym.Env):
 
         done = False
 
-        # ── 时域边界：提交任务 + 事件处理 + 推进时间轴 ─────────
+        # ── 时域边界：提交任务 + 事件处理 → episode 结束 ─────────
         if self._horizon_iters >= self.iters_per_horizon:
             # 时域总提升奖励：本时域档案最优收益 - 本时域起始收益
             # ep_rew_mean = 所有时域提升之和，与 profit 提升强相关
@@ -407,36 +422,21 @@ class ALNSEnv(gym.Env):
             self._episode_event_profit += event_bonus
             reward += event_bonus * 0.02   # 事件奖励小权重，不干扰主奖励
 
-            # 推进时间轴
-            self.t_current += RHC_EXEC_STEP
-
-            if self.t_current >= RHC_TOTAL_DURATION:
-                # 整天结束：计算全天收益，标记 _day_done
-                self._day_done = True
-                from Main import compute_objective as _compute_obj
-                final_p, _, _ = _compute_obj(
-                    self.committed_solution, self.all_ships, self.global_satellites
-                )
-                self._day_final_profit   = final_p
-                self._day_final_load_std = self._load_std()
-                if final_p <= 0:
-                    print(f"[WARN] 天结束崩溃：场景={self._scene_name}, "
-                          f"committed任务数={len(self.committed_task_ids)}")
-                    reward += -5.0
-                else:
-                    terminal_gain = (final_p - self._init_profit) / max(1.0, self._init_profit)
-                    reward += self.w_terminal * terminal_gain * 0.3
-            else:
-                self._day_done = False
-
-            # 时域结束就是一个 episode 结束
+            # 单时域 episode：提交完成即结束
             done = True
+            final_p = self.committed_solution.total_profit
+            if final_p > 0:
+                terminal_gain = (final_p - self._init_profit) / max(1.0, self._init_profit)
+                reward += self.w_terminal * terminal_gain * 0.3
+            else:
+                reward += -5.0
 
         state = np.array(self._optimizer.get_state_vector(), dtype=np.float32)
-        _horizon_ended = (self._horizon_iters == 0 and not done)
+        # done=True 即时域边界（episode 结束）
+        _horizon_ended = done
         best_entry_info = self._optimizer.archive.best_by_obj1()
         _horizon_best   = (-best_entry_info[1][0]) if best_entry_info else cur_profit
-        _h_iter_snap = self.iters_per_horizon if _horizon_ended or done else self._horizon_iters
+        _h_iter_snap = self.iters_per_horizon if _horizon_ended else self._horizon_iters
         info  = {
             "iter":               ctx["total_iter"],
             "profit":             cur_profit,
@@ -451,18 +451,13 @@ class ALNSEnv(gym.Env):
             "horizon_iter":       _h_iter_snap,
             "intermediate_profits": list(self._intermediate_profits),
             "horizon_start_profit": self._horizon_start_profit,
-            "scene":              self._day_scene,
-            # 天级信息（仅当天结束时有效）
-            "day_done":           self._day_done,
-            "day_final_profit":   self._day_final_profit   if self._day_done else 0.0,
-            "day_final_load_std": self._day_final_load_std if self._day_done else 0.0,
+            "scene":              self._scene_name,
         }
         if done:
-            from Main import compute_objective as _compute_obj
-            _fp, _, _ = _compute_obj(
-                self.committed_solution, self.all_ships, self.global_satellites
-            )
-            info["final_profit"] = _fp
+            # final_profit = 本时域执行步长内提交任务的累积收益（执行步长累积收益）
+            info["final_profit"] = self.committed_solution.total_profit
+            info["committed_profit"] = self.committed_solution.total_profit
+            info["load_std"]     = cur_load_std
         return state, float(reward), done, False, info
 
     # ── _handle_pending_events ────────────────────────────────
@@ -496,46 +491,190 @@ class ALNSEnv(gym.Env):
 
     def _insert_emergency(self, event, earliest: float, phase1_end: float) -> float:
         """
-        固定地点突发事件阶段1：
-        在全局卫星的 fixed_access_windows 中搜索 [earliest, phase1_end] 内
-        最早可用时隙，成功则标记占用并返回收益 20，否则返回 0。
+        固定地点突发事件三阶段处理（对齐 RHC_Main._handle_emergency_event）：
+          阶段1：trigger+10min 内快速插入，成功收益=20
+          阶段2：对当前时域重规划（MOALNS），收益 20→5 线性衰减
+          阶段3：全局兜底，收益=5
         """
         target_name = event.target_name
-        if target_name not in self._emergency_windows:
-            return 0.0
+        duration    = getattr(event, "duration", 180.0)
+        trigger     = event.trigger_time
 
-        duration = getattr(event, "duration", 180.0)
-        best_start, best_sat, best_win = float("inf"), None, None
-
-        for sat_id_1based, intervals in self._emergency_windows[target_name].items():
-            sat_idx = sat_id_1based - 1
-            if sat_idx < 0 or sat_idx >= len(self.global_satellites):
-                continue
-            g_sat = self.global_satellites[sat_idx]
-
-            for (ws, we) in intervals:
-                if we <= earliest or ws >= phase1_end:
+        # ── 阶段1：trigger+10min 内快速插入 ─────────────────────
+        def _try_fixed_location_insert(win_start: float, win_end: float):
+            """在 fixed_access_windows 中搜索 [win_start, win_end] 最早空闲时隙。"""
+            if target_name not in self._emergency_windows:
+                return None, None, None
+            best_start, best_sat, best_win = float("inf"), None, None
+            for sat_id_1based, intervals in self._emergency_windows[target_name].items():
+                sat_idx = sat_id_1based - 1
+                if sat_idx < 0 or sat_idx >= len(self.global_satellites):
                     continue
-                q_s = max(ws, earliest)
-                q_e = min(we, phase1_end)
-                if q_e - q_s < duration:
-                    continue
-                for gw in g_sat.windows:
-                    if gw.is_available(q_s, q_s + duration):
-                        if q_s < best_start:
-                            best_start, best_sat, best_win = q_s, g_sat, gw
-                        break
+                g_sat = self.global_satellites[sat_idx]
+                for (ws, we) in intervals:
+                    if we <= win_start or ws >= win_end:
+                        continue
+                    q_s = max(ws, win_start)
+                    q_e = min(we, win_end)
+                    if q_e - q_s < duration:
+                        continue
+                    for gw in g_sat.windows:
+                        if gw.is_available(q_s, q_s + duration):
+                            if q_s < best_start:
+                                best_start, best_sat, best_win = q_s, g_sat, gw
+                            break
+            if best_sat is None:
+                return None, None, None
+            return best_start, best_sat, best_win
 
-        if best_sat is None:
-            return 0.0
+        p1_start, p1_sat, p1_win = _try_fixed_location_insert(earliest, phase1_end)
+        if p1_sat is not None:
+            p1_win.occupy(p1_start, p1_start + duration)
+            event.is_handled     = True
+            event.scheduled_time = p1_start
+            event.scheduled_sat  = p1_sat.sat_id
+            event.response_delay = p1_start - trigger
+            event.actual_profit  = 20.0
+            return 20.0
 
-        best_win.occupy(best_start, best_start + duration)
-        event.is_handled     = True
-        event.scheduled_time = best_start
-        event.scheduled_sat  = best_sat.sat_id
-        event.response_delay = best_start - event.trigger_time
-        event.actual_profit  = 20.0
-        return 20.0
+        # ── 阶段2：对当前时域（horizon_sats）重规划 ──────────────
+        from RHC_Main import (
+            clip_windows_to_horizon, get_eligible_tasks_for_horizon,
+            build_horizon_initial_solution, commit_tasks_in_execution_window,
+            EmergencyEvent as RHCEmergencyEvent,
+        )
+        from Model import Task, TaskType, Ship, ShipType, ScheduledTask, Solution
+        from Main import MOALNSOptimizer, compute_objective
+
+        PHASE2_DECAY  = 3600.0
+        PHASE2_MAX    = 20.0
+        PHASE2_MIN    = 5.0
+
+        replan_end = min(self.t_current + RHC_HORIZON_LEN, RHC_TOTAL_DURATION)
+        exec_end   = min(self.t_current + RHC_EXEC_STEP, RHC_TOTAL_DURATION)
+
+        # 构建突发虚拟任务
+        em_id = -(abs(getattr(event, "event_id", 1)) + 10000)
+        vship = Ship(ship_id=em_id, ship_type=ShipType.TYPE_A, latitude=0.0, longitude=0.0)
+        em_task = Task(
+            task_id=em_id, freq=0, ship=vship, duration=duration,
+            min_interval=0.0, task_type=TaskType.SEEK, dependency_list=[],
+        )
+        em_task.earliest_start = trigger
+        em_task.latest_start   = replan_end - duration
+        em_task.profit         = PHASE2_MAX
+
+        # 解锁 [trigger, exec_end) 内未物理执行的任务
+        to_uncommit = [
+            tid for tid, st in self.committed_solution.task_id_to_scheduled.items()
+            if trigger <= st.start_time < exec_end
+        ]
+        for tid in to_uncommit:
+            self.committed_task_ids.discard(tid)
+            self.committed_solution.task_id_to_scheduled.pop(tid, None)
+            for sat_id_key in list(self.committed_solution.satellite_schedules.keys()):
+                self.committed_solution.satellite_schedules[sat_id_key] = [
+                    s for s in self.committed_solution.satellite_schedules[sat_id_key]
+                    if s.task_id != tid
+                ]
+            for g_sat in self.global_satellites:
+                old = len(g_sat.scheduled_tasks)
+                g_sat.scheduled_tasks = [s for s in g_sat.scheduled_tasks if s.task_id != tid]
+                if len(g_sat.scheduled_tasks) < old:
+                    g_sat.invalidate_cache()
+
+        replan_sats     = clip_windows_to_horizon(self.global_satellites, trigger, replan_end)
+        replan_eligible = get_eligible_tasks_for_horizon(
+            self.all_ships, trigger, replan_end,
+            self.committed_task_ids, self.committed_solution,
+        )
+        replan_eligible.append(em_task)
+        succ_map = {t.task_id: [] for t in replan_eligible}
+        for t in replan_eligible:
+            succ_map[t.task_id] = [
+                s for s in self._successor_map.get(t.task_id, [])
+                if s in succ_map
+            ]
+        for tid in self.committed_task_ids:
+            if tid not in succ_map:
+                succ_map[tid] = []
+
+        frozen = [st for sat in replan_sats
+                  for st in sat.scheduled_tasks
+                  if st.task_id in self.committed_task_ids]
+
+        init_sol = build_horizon_initial_solution(
+            replan_eligible, replan_sats,
+            self.committed_solution, trigger, replan_end,
+            self.committed_task_ids,
+        )
+
+        replan_optimizer = MOALNSOptimizer(
+            satellites=replan_sats,
+            successor_map=succ_map,
+            all_ships=self.all_ships,
+            plan_duration=replan_end,
+            archive_max_size=30,
+            random_seed=int(trigger),
+            frozen_tasks=frozen,
+        )
+        archive, _ = replan_optimizer.run(
+            initial_sol=init_sol,
+            max_iterations=max(200, self.iters_per_horizon // 5),
+            initial_segment_size=20,
+            min_remove=2,
+            max_remove=5,
+            init_temperature=30.0,
+            cooling_rate=0.997,
+            weight_decay=0.8,
+            no_improve_threshold=100,
+            max_restarts=1,
+            archive_refresh_interval=20,
+        )
+        best_entry = archive.best_by_obj1()
+        if best_entry:
+            best_sol = best_entry[0]
+            for sat in replan_sats:
+                sat.scheduled_tasks = list(best_sol.satellite_schedules.get(sat.sat_id, []))
+                sat.invalidate_cache()
+            init_sol = best_sol
+
+        commit_tasks_in_execution_window(
+            init_sol, trigger, exec_end,
+            self.committed_solution, self.committed_task_ids,
+            self.global_satellites,
+        )
+
+        if em_id in self.committed_solution.task_id_to_scheduled:
+            em_st = self.committed_solution.task_id_to_scheduled[em_id]
+            delay = em_st.start_time - trigger
+            if delay <= 0:
+                profit = PHASE2_MAX
+            elif delay < PHASE2_DECAY:
+                profit = PHASE2_MAX - (PHASE2_MAX - PHASE2_MIN) * (delay / PHASE2_DECAY)
+            else:
+                profit = PHASE2_MIN
+            em_st.profit = profit
+            event.is_handled     = True
+            event.scheduled_time = em_st.start_time
+            event.scheduled_sat  = em_st.satellite_id
+            event.response_delay = delay
+            event.actual_profit  = profit
+            return profit
+
+        # ── 阶段3：全局兜底，收益=5 ─────────────────────────────
+        p3_start, p3_sat, p3_win = _try_fixed_location_insert(replan_end, RHC_TOTAL_DURATION)
+        if p3_sat is not None:
+            p3_win.occupy(p3_start, p3_start + duration)
+            event.is_handled     = True
+            event.scheduled_time = p3_start
+            event.scheduled_sat  = p3_sat.sat_id
+            event.response_delay = p3_start - trigger
+            event.actual_profit  = PHASE2_MIN
+            return PHASE2_MIN
+
+        event.is_handled = False
+        return 0.0
 
     def _insert_ship_turn(self, event, earliest: float, phase1_end: float) -> float:
         """

@@ -68,12 +68,17 @@ class ExperimentLogger:
         "total_timesteps",
         "scene_name",
         "seed",
-        # 收益
-        "committed_profit",       # 含 bonus 的最终提交收益
-        "raw_profit",             # 不含 bonus 的原始收益
-        "bonus",                  # 组合奖励总额
-        "ship_bonus_count",       # 触发船级奖励的船数
-        "sat_full_cover_count",   # 触发卫星全覆盖奖励的卫星数
+        # 时域收益（单个 episode / 1h 执行窗口）
+        "committed_profit",       # 本时域已提交收益
+        "raw_profit",
+        "bonus",
+        "ship_bonus_count",
+        "sat_full_cover_count",
+        # 天级别累积收益（每 24 个 episode = 1 天）
+        "day_idx",                # 当前是第几天（1-based）
+        "day_ep_in_day",          # 天内第几个时域（1-24）
+        "day_accum_profit",       # 本天已累积收益（当前 ep 为止）
+        "day_total_profit",       # 本天全天总收益（仅第 24 个 ep 填入）
         # 任务完成情况
         "committed_task_count",
         "seek_count",
@@ -82,9 +87,9 @@ class ExperimentLogger:
         # 负载均衡
         "load_std",
         # PPO 视角
-        "ep_reward",              # episode 累计奖励
-        "avg_entropy",            # episode 内策略平均熵（-log_prob 估计）
-        "avg_value",              # episode 内值函数平均输出
+        "ep_reward",
+        "avg_entropy",
+        "avg_value",
         # 算子选择（9 个）
         "action_0", "action_1", "action_2",
         "action_3", "action_4", "action_5",
@@ -130,9 +135,10 @@ class ExperimentLogger:
         "scene_name",
     ]
 
-    def __init__(self, exp_name: str, config: Dict[str, Any], base_dir: str = None):
+    def __init__(self, exp_name: str, config: Dict[str, Any],
+                 output_base: Optional[str] = None):
         self.exp_name = exp_name
-        self.exp_dir  = os.path.join(base_dir or OUTPUT_BASE, exp_name)
+        self.exp_dir  = os.path.join(output_base or OUTPUT_BASE, exp_name)
         os.makedirs(self.exp_dir, exist_ok=True)
 
         # ── 保存配置 ──────────────────────────────────────────
